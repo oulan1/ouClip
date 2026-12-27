@@ -1,7 +1,128 @@
-use crate::models::AudioDeviceInfo;
+use crate::models::{AudioDeviceInfo, MicDenoise};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+
+/// Returns the ffmpeg audio filter chain for real-time microphone noise suppression.
+pub fn mic_denoise_filter(level: &MicDenoise) -> Option<&'static str> {
+    match level {
+        MicDenoise::Off => None,
+        MicDenoise::Light => Some("highpass=f=80,lowpass=f=12000,afftdn=nf=-25"),
+        MicDenoise::Medium => {
+            Some("highpass=f=100,lowpass=f=10000,anlmdn=s=7:p=0.002:r=0.002:m=15,afftdn=nf=-20")
+        }
+        MicDenoise::Strong => Some(
+            "highpass=f=110,lowpass=f=9500,afftdn=nr=18:nf=-28:tn=1,acompressor=threshold=-20dB:ratio=3:attack=5:release=60,agate=threshold=0.015:ratio=2.5:attack=10:release=180",
+        ),
+    }
+}
+
+/// Records `duration_secs` of raw 48kHz stereo f32le IEEE-float WAV from the selected WASAPI mic.
+#[cfg(windows)]
+pub fn record_mic_wav(
+    device_id: Option<String>,
+    out_wav: &Path,
+    duration_secs: f32,
+) -> Result<(), String> {
+    use std::collections::VecDeque;
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+    use wasapi::{initialize_mta, Direction, SampleType, StreamMode, WaveFormat};
+
+    const SAMPLE_RATE: usize = 48_000;
+    const CHANNELS: usize = 2;
+    const BYTES_PER_FRAME: usize = CHANNELS * 4;
+
+    let _ = initialize_mta();
+    let device = find_device_by_id(&Direction::Capture, device_id.as_deref())
+        .ok_or_else(|| "Микрофон не найден".to_string())?;
+    let mut client = device
+        .get_iaudioclient()
+        .map_err(|e| format!("WASAPI client error: {e}"))?;
+    let format = WaveFormat::new(32, 32, &SampleType::Float, SAMPLE_RATE, CHANNELS, None);
+    let mode = StreamMode::PollingShared {
+        autoconvert: true,
+        buffer_duration_hns: 1_000_000,
+    };
+    client
+        .initialize_client(&format, &Direction::Capture, &mode)
+        .map_err(|e| format!("WASAPI init error: {e}"))?;
+    let capture = client
+        .get_audiocaptureclient()
+        .map_err(|e| format!("WASAPI capture error: {e}"))?;
+    client
+        .start_stream()
+        .map_err(|e| format!("WASAPI start error: {e}"))?;
+
+    let target_ms = (duration_secs.clamp(1.0, 15.0) * 1000.0) as u64;
+    let mut raw_deque: VecDeque<u8> = VecDeque::with_capacity(SAMPLE_RATE * BYTES_PER_FRAME * 2);
+    let mut pcm = Vec::<u8>::with_capacity(SAMPLE_RATE * BYTES_PER_FRAME * 6);
+    let start = Instant::now();
+    let silence_10ms = vec![0u8; SAMPLE_RATE / 100 * BYTES_PER_FRAME];
+
+    while start.elapsed() < Duration::from_millis(target_ms) {
+        loop {
+            match capture.get_next_packet_size() {
+                Ok(Some(frames)) if frames > 0 => {
+                    if capture.read_from_device_to_deque(&mut raw_deque).is_err() {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        let take = (raw_deque.len() / BYTES_PER_FRAME) * BYTES_PER_FRAME;
+        if take > 0 {
+            pcm.extend(raw_deque.drain(..take));
+        } else {
+            let expected_bytes = (start.elapsed().as_secs_f64() * SAMPLE_RATE as f64) as usize * BYTES_PER_FRAME;
+            if expected_bytes > pcm.len() + silence_10ms.len() {
+                pcm.extend_from_slice(&silence_10ms);
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    let _ = client.stop_stream();
+
+    if let Some(parent) = out_wav.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    // Write IEEE-float (audio format = 3) stereo 48kHz WAV header.
+    let data_len = pcm.len() as u32;
+    let byte_rate = (SAMPLE_RATE * BYTES_PER_FRAME) as u32;
+    let block_align = BYTES_PER_FRAME as u16;
+    let mut file = std::fs::File::create(out_wav).map_err(|e| format!("WAV create error: {e}"))?;
+    let mut hdr = Vec::with_capacity(44);
+    hdr.extend_from_slice(b"RIFF");
+    hdr.extend_from_slice(&(36u32.saturating_add(data_len)).to_le_bytes());
+    hdr.extend_from_slice(b"WAVE");
+    hdr.extend_from_slice(b"fmt ");
+    hdr.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
+    hdr.extend_from_slice(&3u16.to_le_bytes()); // WAVE_FORMAT_IEEE_FLOAT
+    hdr.extend_from_slice(&(CHANNELS as u16).to_le_bytes());
+    hdr.extend_from_slice(&(SAMPLE_RATE as u32).to_le_bytes());
+    hdr.extend_from_slice(&byte_rate.to_le_bytes());
+    hdr.extend_from_slice(&block_align.to_le_bytes());
+    hdr.extend_from_slice(&32u16.to_le_bytes()); // bits per sample
+    hdr.extend_from_slice(b"data");
+    hdr.extend_from_slice(&data_len.to_le_bytes());
+    file.write_all(&hdr).map_err(|e| format!("WAV header error: {e}"))?;
+    file.write_all(&pcm).map_err(|e| format!("WAV write error: {e}"))?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn record_mic_wav(
+    _device_id: Option<String>,
+    _out_wav: &Path,
+    _duration_secs: f32,
+) -> Result<(), String> {
+    Err("Тест микрофона поддерживается только на Windows".to_string())
+}
 
 pub struct PipeAudioSession {
     stop_flag: Arc<AtomicBool>,

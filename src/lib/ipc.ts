@@ -10,6 +10,8 @@ import type {
   ExportRequest,
   ExportResult,
   HardwareInfo,
+  MicDenoise,
+  MicPreviewResult,
   RamEstimate,
   UpdateInfo,
 } from "../types";
@@ -33,6 +35,7 @@ const MOCK_CONFIG: AppConfig = {
   mic_device_id: "mic1",
   default_system_volume: 1.0,
   default_mic_volume: 1.0,
+  mic_denoise: "off",
   no_duplicate_replay: true,
   show_overlay: true,
   replay_hotkey: "Alt+F10",
@@ -455,6 +458,23 @@ export const ipc = {
 
   minimize: () => (isTauriEnv() ? invoke("window_minimize") : Promise.resolve()),
   toggleMaximize: () => (isTauriEnv() ? invoke("window_toggle_maximize") : Promise.resolve()),
+  setFullscreen: (fullscreen: boolean) =>
+    isTauriEnv() ? invoke("window_set_fullscreen", { fullscreen }) : Promise.resolve(),
+  async recordMicPreview(
+    deviceId: string | null,
+    denoise: MicDenoise
+  ): Promise<MicPreviewResult> {
+    if (isTauriEnv()) {
+      return invoke<MicPreviewResult>("record_mic_preview", { deviceId, denoise });
+    }
+    return { raw_url: "", filtered_url: "" };
+  },
+  async renderMicPreview(denoise: MicDenoise): Promise<string | null> {
+    if (isTauriEnv()) {
+      return invoke<string | null>("render_mic_preview", { denoise });
+    }
+    return null;
+  },
   hideToTray: () => (isTauriEnv() ? invoke("window_hide_to_tray") : Promise.resolve()),
   overlaySetVisible: (visible: boolean) =>
     isTauriEnv() ? invoke("overlay_set_visible", { visible }) : Promise.resolve(),

@@ -481,7 +481,8 @@ impl CaptureEngine {
             || old_cfg.aspect_mode != new_cfg.aspect_mode
             || old_cfg.audio_mode != new_cfg.audio_mode
             || old_cfg.system_device_id != new_cfg.system_device_id
-            || old_cfg.mic_device_id != new_cfg.mic_device_id;
+            || old_cfg.mic_device_id != new_cfg.mic_device_id
+            || old_cfg.mic_denoise != new_cfg.mic_denoise;
 
         *self.config.lock() = new_cfg.clone();
 
@@ -1082,9 +1083,9 @@ fn build_capture_args(
     };
 
     let ddagrab_input = if hdr_enabled {
-        format!("ddagrab=output_idx={monitor_index}:framerate={fps}:dup_frames=0:output_fmt=16bit")
+        format!("ddagrab=output_idx={monitor_index}:framerate={fps}:dup_frames=1:output_fmt=16bit")
     } else {
-        format!("ddagrab=output_idx={monitor_index}:framerate={fps}:dup_frames=0")
+        format!("ddagrab=output_idx={monitor_index}:framerate={fps}:dup_frames=1")
     };
 
     let vf = if hdr_enabled {
@@ -1096,7 +1097,7 @@ fn build_capture_args(
                 String::new()
             };
             format!(
-                "hwdownload,format=rgbaf16le,libplacebo=custom_shader_path={shader}:tonemapping=clip:peak_detect=0:dithering=none{size_opt}:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=nv12,setsar=1:1"
+                "hwdownload,format=rgbaf16le,libplacebo=custom_shader_path={shader}:tonemapping=clip:peak_detect=0:dithering=none:upscaler=bilinear:downscaler=bilinear{size_opt}:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=nv12,setsar=1:1"
             )
         } else {
             let npl = sdr_white_nits.clamp(80, 1000);
@@ -1152,6 +1153,8 @@ fn build_capture_args(
     }
 
     args.extend([
+        "-filter_threads".to_string(),
+        "4".to_string(),
         "-vf".to_string(),
         vf,
         "-fps_mode".to_string(),
@@ -1181,17 +1184,13 @@ fn build_capture_args(
 
     match encoder {
         "av1_nvenc" | "hevc_nvenc" | "h264_nvenc" => {
-            let preset = if fps >= 180 {
-                "p1"
-            } else if fps >= 120 {
-                "p2"
-            } else {
-                "p4"
-            };
+            let preset = if fps >= 120 { "p1" } else { "p2" };
             args.extend([
                 "-bf".to_string(),
                 "0".to_string(),
                 "-forced-idr".to_string(),
+                "1".to_string(),
+                "-zerolatency".to_string(),
                 "1".to_string(),
                 "-preset".to_string(),
                 preset.to_string(),
@@ -1258,6 +1257,9 @@ fn build_capture_args(
         "title=System".to_string(),
     ]);
     if mic_pipe.is_some() {
+        if let Some(af) = crate::audio::mic_denoise_filter(&cfg.mic_denoise) {
+            args.extend(["-filter:a:1".to_string(), af.to_string()]);
+        }
         args.extend([
             "-b:a:1".to_string(),
             "160k".to_string(),

@@ -1,5 +1,11 @@
 export type AspectMode = "stretch16x9" | "original";
 export type AudioMode = "system_only" | "system_and_mic";
+export type MicDenoise = "off" | "light" | "medium" | "strong";
+
+export interface MicPreviewResult {
+  raw_url: string;
+  filtered_url: string;
+}
 export type CodecPref = "auto" | "av1" | "hevc" | "h264";
 export type QualityPreset = "high" | "balanced" | "compact" | "custom";
 export type ResolutionPref = "native" | "p1440" | "p1080" | "p720";
@@ -20,6 +26,7 @@ export interface AppConfig {
   mic_device_id: string | null;
   default_system_volume: number;
   default_mic_volume: number;
+  mic_denoise: MicDenoise;
   no_duplicate_replay: boolean;
   show_overlay: boolean;
   replay_hotkey: string;

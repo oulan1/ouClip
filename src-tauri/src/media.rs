@@ -63,6 +63,15 @@ impl MediaStore {
         self.server_port
     }
 
+    pub fn cache_dir(&self) -> PathBuf {
+        self.cache_dir.clone()
+    }
+
+    pub fn register_temp_audio(&self, key: &str, path: PathBuf) -> String {
+        let stamp = Local::now().timestamp_millis();
+        format!("{}?v={stamp}", self.register_route(key.to_string(), path, "audio/mp4"))
+    }
+
     pub fn clips_dir(&self) -> PathBuf {
         self.clips_dir.lock().clone()
     }

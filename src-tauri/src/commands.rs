@@ -1,11 +1,12 @@
-use crate::audio::list_audio_devices;
+use crate::audio::{list_audio_devices, mic_denoise_filter, record_mic_wav};
 use crate::capture::{
     download_ffmpeg, locate_ffmpeg, probe_ffmpeg_version, probe_supported_encoders, CaptureEngine,
 };
 use crate::media::MediaStore;
 use crate::models::{
     AppConfig, AudioDeviceInfo, AudioTracksPayload, BootstrapPayload, CaptureStatus, ClipMeta,
-    ExportRequest, ExportResult, HardwareInfo, RamEstimate, UpdateInfo,
+    ExportRequest, ExportResult, HardwareInfo, MicDenoise, MicPreviewResult, RamEstimate,
+    UpdateInfo,
 };
 use crate::ram_calc::estimate_ram_usage;
 use crate::sysinfo::build_hardware_info;
@@ -411,6 +412,103 @@ pub fn window_toggle_maximize(app: AppHandle) {
             let _ = w.maximize();
         }
     }
+}
+
+#[tauri::command]
+pub fn window_set_fullscreen(app: AppHandle, fullscreen: bool) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.set_fullscreen(fullscreen);
+    }
+}
+
+fn encode_mic_preview_file(
+    ffmpeg: &std::path::Path,
+    raw_wav: &std::path::Path,
+    out_m4a: &std::path::Path,
+    denoise: Option<&MicDenoise>,
+) -> Result<(), String> {
+    let mut cmd = std::process::Command::new(ffmpeg);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(raw_wav);
+    if let Some(level) = denoise {
+        if let Some(af) = mic_denoise_filter(level) {
+            cmd.args(["-af", af]);
+        }
+    }
+    cmd.args(["-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart"])
+        .arg(out_m4a);
+    let status = cmd
+        .status()
+        .map_err(|e| format!("ffmpeg mic preview error: {e}"))?;
+    if !status.success() {
+        return Err("Не удалось обработать запись микрофона".to_string());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn record_mic_preview(
+    state: State<'_, Arc<AppState>>,
+    device_id: Option<String>,
+    denoise: MicDenoise,
+) -> Result<MicPreviewResult, String> {
+    let ff = state
+        .capture
+        .ffmpeg_path()
+        .ok_or_else(|| "ffmpeg.exe не найден".to_string())?;
+    let cache = state.media.cache_dir();
+    let raw_wav = cache.join("mic_preview_raw.wav");
+    let raw_m4a = cache.join("mic_preview_raw.m4a");
+    let clean_m4a = cache.join("mic_preview_clean.m4a");
+    let wav_clone = raw_wav.clone();
+    let raw_m4a_clone = raw_m4a.clone();
+    let clean_m4a_clone = clean_m4a.clone();
+
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        record_mic_wav(device_id, &wav_clone, 5.0)?;
+        encode_mic_preview_file(&ff, &wav_clone, &raw_m4a_clone, None)?;
+        encode_mic_preview_file(&ff, &wav_clone, &clean_m4a_clone, Some(&denoise))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))??;
+
+    Ok(MicPreviewResult {
+        raw_url: state.media.register_temp_audio("mic_prev_raw", raw_m4a),
+        filtered_url: state.media.register_temp_audio("mic_prev_clean", clean_m4a),
+    })
+}
+
+#[tauri::command]
+pub async fn render_mic_preview(
+    state: State<'_, Arc<AppState>>,
+    denoise: MicDenoise,
+) -> Result<Option<String>, String> {
+    let raw_wav = state.media.cache_dir().join("mic_preview_raw.wav");
+    if !raw_wav.exists() {
+        return Ok(None);
+    }
+    let ff = state
+        .capture
+        .ffmpeg_path()
+        .ok_or_else(|| "ffmpeg.exe не найден".to_string())?;
+    let clean_m4a = state.media.cache_dir().join("mic_preview_clean.m4a");
+    let clean_clone = clean_m4a.clone();
+
+    tokio::task::spawn_blocking(move || {
+        encode_mic_preview_file(&ff, &raw_wav, &clean_clone, Some(&denoise))
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))??;
+
+    Ok(Some(
+        state.media.register_temp_audio("mic_prev_clean", clean_m4a),
+    ))
 }
 
 #[tauri::command]

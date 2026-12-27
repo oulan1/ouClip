@@ -1,5 +1,18 @@
-import { useEffect, useState } from "react";
-import { AlertTriangle, Cpu, Eye, FolderOpen, HardDrive, RefreshCw, Sparkles, Volume2, Video } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  Cpu,
+  Eye,
+  FolderOpen,
+  HardDrive,
+  Mic,
+  Play,
+  RefreshCw,
+  Sparkles,
+  Square,
+  Volume2,
+  Video,
+} from "lucide-react";
 import { HotkeyRecorder } from "./HotkeyRecorder";
 import { formatBufferLabel, humanEncoderLabel } from "../lib/format";
 import { ipc } from "../lib/ipc";
@@ -11,6 +24,8 @@ import type {
   AudioMode,
   CodecPref,
   HardwareInfo,
+  MicDenoise,
+  MicPreviewResult,
   QualityPreset,
   RamEstimate,
   ResolutionPref,
@@ -56,6 +71,108 @@ export function SettingsView({
     effective_mbps: 10,
   });
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [micPreview, setMicPreview] = useState<MicPreviewResult | null>(null);
+  const [micRecording, setMicRecording] = useState(false);
+  const [micCountdown, setMicCountdown] = useState(0);
+  const [micRendering, setMicRendering] = useState(false);
+  const [micPlayingMode, setMicPlayingMode] = useState<"raw" | "filtered" | null>(null);
+  const micAudioRef = useRef<HTMLAudioElement>(null);
+  const micCountdownRef = useRef<number | null>(null);
+
+  const selectedMonitor =
+    hardware.monitors.find((m) => m.index === config.monitor_index) ??
+    hardware.monitors[config.monitor_index];
+  const showHdrFpsWarning =
+    Boolean(selectedMonitor?.hdr_enabled) &&
+    config.resolution === "native" &&
+    config.fps > 120;
+
+  useEffect(() => {
+    return () => {
+      if (micCountdownRef.current !== null) {
+        window.clearInterval(micCountdownRef.current);
+      }
+      micAudioRef.current?.pause();
+    };
+  }, []);
+
+  const stopMicPreviewAudio = () => {
+    const el = micAudioRef.current;
+    if (el) {
+      el.pause();
+      el.currentTime = 0;
+    }
+    setMicPlayingMode(null);
+  };
+
+  const playMicPreview = (mode: "raw" | "filtered", overrideUrl?: string) => {
+    if (!micPreview && !overrideUrl) return;
+    if (!overrideUrl && micPlayingMode === mode) {
+      stopMicPreviewAudio();
+      return;
+    }
+    const url = overrideUrl ?? (mode === "raw" ? micPreview?.raw_url : micPreview?.filtered_url);
+    const el = micAudioRef.current;
+    if (!el || !url) return;
+    el.pause();
+    el.src = url;
+    el.currentTime = 0;
+    setMicPlayingMode(mode);
+    void el.play().catch((err) => {
+      setMicPlayingMode(null);
+      onToast(`Не удалось воспроизвести запись: ${err}`, "error");
+    });
+  };
+
+  const handleRecordMicPreview = async () => {
+    if (micRecording) return;
+    stopMicPreviewAudio();
+    setMicRecording(true);
+    setMicCountdown(5);
+    let left = 5;
+    micCountdownRef.current = window.setInterval(() => {
+      left -= 1;
+      setMicCountdown(Math.max(0, left));
+      if (left <= 0 && micCountdownRef.current !== null) {
+        window.clearInterval(micCountdownRef.current);
+        micCountdownRef.current = null;
+      }
+    }, 1000);
+    try {
+      const res = await ipc.recordMicPreview(config.mic_device_id, config.mic_denoise);
+      setMicPreview(res);
+      onToast("Тест микрофона готов — сравни оригинал и фильтр", "success");
+    } catch (e) {
+      onToast(`Ошибка теста микрофона: ${e}`, "error");
+    } finally {
+      if (micCountdownRef.current !== null) {
+        window.clearInterval(micCountdownRef.current);
+        micCountdownRef.current = null;
+      }
+      setMicRecording(false);
+      setMicCountdown(0);
+    }
+  };
+
+  const handleDenoiseChange = async (level: MicDenoise) => {
+    patch({ mic_denoise: level });
+    if (!micPreview) return;
+    const wasPlayingFiltered = micPlayingMode === "filtered";
+    setMicRendering(true);
+    try {
+      const nextUrl = await ipc.renderMicPreview(level);
+      if (nextUrl) {
+        setMicPreview((prev) => (prev ? { ...prev, filtered_url: nextUrl } : prev));
+        if (wasPlayingFiltered) {
+          playMicPreview("filtered", nextUrl);
+        }
+      }
+    } catch (e) {
+      onToast(`Не удалось применить фильтр: ${e}`, "error");
+    } finally {
+      setMicRendering(false);
+    }
+  };
 
   useEffect(() => {
     let active = true;
@@ -354,6 +471,24 @@ export function SettingsView({
               }
             />
 
+            {showHdrFpsWarning && (
+              <div
+                className="mb-3 mt-1 flex items-start gap-2 rounded-[14px] border px-3.5 py-2.5 text-[12px] leading-snug"
+                style={{
+                  backgroundColor: "rgba(255, 183, 77, 0.08)",
+                  borderColor: "rgba(255, 183, 77, 0.28)",
+                  color: "#FFD8A8",
+                }}
+              >
+                <AlertTriangle size={15} className="mt-0.5 shrink-0" />
+                <span>
+                  При HDR {selectedMonitor ? `${selectedMonitor.height}p` : "1440p"} предел
+                  захвата через PCIe ≈ 95–100 FPS. Для полной плавности выберите 60 FPS
+                  (1440p) или 120 FPS (1080p), либо отключите HDR (Win+Alt+B) для честных 240 FPS.
+                </span>
+              </div>
+            )}
+
             <SettingRow
               title="Кодек"
               description="Auto выбирает AV1 NVENC (при поддержке), затем HEVC / H.264"
@@ -482,21 +617,137 @@ export function SettingsView({
             />
 
             {config.audio_mode === "system_and_mic" && (
-              <SettingRow
-                title="Микрофон"
-                control={
-                  <M3Select
-                    className="min-w-[260px] max-w-[320px]"
-                    value={config.mic_device_id ?? ""}
-                    ariaLabel="Микрофон"
-                    onChange={(v) => patch({ mic_device_id: v || null })}
-                    options={[
-                      { value: "", label: "По умолчанию (система)" },
-                      ...audioInputs.map((d) => ({ value: d.id, label: d.name })),
-                    ]}
+              <>
+                <SettingRow
+                  title="Микрофон"
+                  control={
+                    <M3Select
+                      className="min-w-[260px] max-w-[320px]"
+                      value={config.mic_device_id ?? ""}
+                      ariaLabel="Микрофон"
+                      onChange={(v) => patch({ mic_device_id: v || null })}
+                      options={[
+                        { value: "", label: "По умолчанию (система)" },
+                        ...audioInputs.map((d) => ({ value: d.id, label: d.name })),
+                      ]}
+                    />
+                  }
+                />
+
+                <SettingRow
+                  title="Шумоподавление микрофона"
+                  description="Встроенный фильтр ffmpeg без драйверов — можно сразу записать 5 с и сравнить A/B"
+                  control={
+                    <M3Select<MicDenoise>
+                      className="min-w-[230px]"
+                      value={config.mic_denoise}
+                      ariaLabel="Шумоподавление микрофона"
+                      onChange={(v) => void handleDenoiseChange(v)}
+                      options={[
+                        { value: "off", label: "Выключено" },
+                        { value: "light", label: "Лёгкое (гул ПК)" },
+                        { value: "medium", label: "Среднее (клавиатура)" },
+                        { value: "strong", label: "Сильное (студийное)" },
+                      ]}
+                    />
+                  }
+                />
+
+                <div className="flex flex-wrap items-center justify-between gap-2 py-3">
+                  <div className="text-[12px]" style={{ color: "var(--md-sys-color-on-surface-variant)" }}>
+                    {micRecording
+                      ? `Идёт запись микрофона… осталось ${micCountdown} с`
+                      : micRendering
+                        ? "Применение фильтра…"
+                        : micPreview
+                          ? "Сравните звучание; смена режима обновляет фильтр мгновенно"
+                          : "Запишите короткий образец, чтобы проверить уровень шумоподавления"}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={micRecording}
+                      onClick={() => void handleRecordMicPreview()}
+                      className="m3-state inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium"
+                      style={{
+                        backgroundColor: micRecording
+                          ? "rgba(242, 184, 181, 0.16)"
+                          : "var(--md-sys-color-surface-container-high)",
+                        borderColor: micRecording
+                          ? "rgba(242, 184, 181, 0.45)"
+                          : "var(--md-sys-color-outline-variant)",
+                        color: micRecording
+                          ? "var(--md-sys-color-error)"
+                          : "var(--md-sys-color-on-surface)",
+                      }}
+                    >
+                      <Mic size={13} />
+                      {micRecording ? `Запись ${micCountdown} с…` : "Тест (5 с)"}
+                    </button>
+
+                    {micPreview && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => playMicPreview("raw")}
+                          className="m3-state inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium"
+                          style={{
+                            backgroundColor:
+                              micPlayingMode === "raw"
+                                ? "var(--md-sys-color-secondary-container)"
+                                : "transparent",
+                            borderColor:
+                              micPlayingMode === "raw"
+                                ? "transparent"
+                                : "var(--md-sys-color-outline-variant)",
+                            color:
+                              micPlayingMode === "raw"
+                                ? "var(--md-sys-color-on-secondary-container)"
+                                : "var(--md-sys-color-on-surface-variant)",
+                          }}
+                        >
+                          {micPlayingMode === "raw" ? (
+                            <Square size={11} fill="currentColor" />
+                          ) : (
+                            <Play size={11} fill="currentColor" />
+                          )}
+                          Оригинал
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={micRendering}
+                          onClick={() => playMicPreview("filtered")}
+                          className="m3-state inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-[12px] font-medium"
+                          style={{
+                            backgroundColor:
+                              micPlayingMode === "filtered"
+                                ? "var(--md-sys-color-primary)"
+                                : "var(--md-sys-color-primary-container)",
+                            color:
+                              micPlayingMode === "filtered"
+                                ? "var(--md-sys-color-on-primary)"
+                                : "var(--md-sys-color-on-primary-container)",
+                          }}
+                        >
+                          {micPlayingMode === "filtered" ? (
+                            <Square size={11} fill="currentColor" />
+                          ) : (
+                            <Play size={11} fill="currentColor" />
+                          )}
+                          С фильтром
+                        </button>
+                      </>
+                    )}
+                  </div>
+                  <audio
+                    ref={micAudioRef}
+                    crossOrigin="anonymous"
+                    onEnded={() => setMicPlayingMode(null)}
+                    className="hidden"
                   />
-                }
-              />
+                </div>
+              </>
             )}
 
             <SettingRow

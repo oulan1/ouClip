@@ -80,6 +80,21 @@ export function EditorModal({
   const [gameDraft, setGameDraft] = useState(clip.game);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const isFullscreenRef = useRef(false);
+
+  const setFullscreenMode = (next: boolean) => {
+    isFullscreenRef.current = next;
+    setIsFullscreen(next);
+    void ipc.setFullscreen(next);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (isFullscreenRef.current) {
+        void ipc.setFullscreen(false);
+      }
+    };
+  }, []);
 
   const audioDirty =
     micMuted !== clip.mic_muted ||
@@ -168,7 +183,7 @@ export function EditorModal({
       if (tag === "INPUT" || tag === "TEXTAREA") return;
       if (e.key === "Escape") {
         if (isFullscreen) {
-          setIsFullscreen(false);
+          setFullscreenMode(false);
         } else {
           onClose();
         }
@@ -176,7 +191,7 @@ export function EditorModal({
       }
       if (e.key.toLowerCase() === "f") {
         e.preventDefault();
-        setIsFullscreen((v) => !v);
+        setFullscreenMode(!isFullscreen);
         return;
       }
       if (e.key === " ") {
@@ -380,25 +395,38 @@ export function EditorModal({
 
   return (
     <div
-      className="fixed inset-0 z-[90] flex items-center justify-center p-4 backdrop-blur-md"
-      style={{ backgroundColor: "rgba(10, 8, 14, 0.78)" }}
+      className={
+        isFullscreen
+          ? "fixed inset-0 z-[150] flex items-center justify-center bg-black p-0"
+          : "fixed inset-0 z-[90] flex items-center justify-center p-4 backdrop-blur-md"
+      }
+      style={isFullscreen ? undefined : { backgroundColor: "rgba(10, 8, 14, 0.78)" }}
       role="dialog"
       aria-modal="true"
       aria-label={`Редактор клипа ${clip.game}`}
-      onClick={onClose}
+      onClick={isFullscreen ? undefined : onClose}
     >
       <div
-        className="anim-scale-in flex max-h-[95vh] w-full max-w-[1220px] flex-col overflow-hidden rounded-[24px] border"
-        style={{
-          backgroundColor: "var(--md-sys-color-surface-container-low)",
-          borderColor: "rgba(208, 188, 255, 0.16)",
-          boxShadow: "var(--md-sys-elevation-3)",
-        }}
+        className={
+          isFullscreen
+            ? "flex h-screen w-screen flex-col overflow-hidden bg-black"
+            : "anim-scale-in flex max-h-[95vh] w-full max-w-[1220px] flex-col overflow-hidden rounded-[24px] border"
+        }
+        style={
+          isFullscreen
+            ? undefined
+            : {
+                backgroundColor: "var(--md-sys-color-surface-container-low)",
+                borderColor: "rgba(208, 188, 255, 0.16)",
+                boxShadow: "var(--md-sys-elevation-3)",
+              }
+        }
         onClick={(e) => e.stopPropagation()}
       >
         {/* Top bar */}
+        {!isFullscreen && (
         <div
-          className="flex shrink-0 items-center justify-between gap-4 border-b px-5 py-3"
+          className="flex shrink-0 items-center justify-between gap-4 border-b px-5 py-2.5"
           style={{ borderColor: "var(--md-sys-color-outline-variant)" }}
         >
           <div className="min-w-0 flex-1">
@@ -471,16 +499,17 @@ export function EditorModal({
             <X size={20} />
           </button>
         </div>
+        )}
 
         {/* Scrollable body */}
-        <div className="m3-scroll flex-1 space-y-3 p-4">
-          {/* Video stage — enlarged preview + true window-fullscreen mode (F or double-click) */}
-          <div className="flex flex-col items-center gap-2">
+        <div className={isFullscreen ? "flex-1 overflow-hidden p-0" : "m3-scroll flex-1 space-y-2.5 p-3.5"}>
+          {/* Video stage — enlarged preview + true fullscreen mode (F or double-click) */}
+          <div className={isFullscreen ? "flex h-full w-full flex-col" : "flex flex-col items-center gap-2"}>
             <div
               className={
                 isFullscreen
-                  ? "fixed inset-0 z-[150] flex h-screen w-screen flex-col items-center justify-center bg-black"
-                  : "relative flex h-[min(52vh,540px)] min-h-[240px] w-full items-center justify-center overflow-hidden rounded-[16px] bg-black"
+                  ? "relative flex h-screen w-screen flex-col items-center justify-center bg-black"
+                  : "relative flex h-[min(50vh,520px)] min-h-[220px] w-full items-center justify-center overflow-hidden rounded-[16px] bg-black"
               }
             >
               <div
@@ -490,7 +519,7 @@ export function EditorModal({
                     : "relative h-full max-w-full"
                 }
                 style={isFullscreen ? undefined : { aspectRatio: `${videoAspect}` }}
-                onDoubleClick={() => setIsFullscreen((v) => !v)}
+                onDoubleClick={() => setFullscreenMode(!isFullscreen)}
               >
                 {clip.video_url ? (
                   <video
@@ -591,7 +620,7 @@ export function EditorModal({
                   )}
                   <button
                     type="button"
-                    onClick={() => setIsFullscreen(false)}
+                    onClick={() => setFullscreenMode(false)}
                     aria-label="Выйти из полноэкранного режима"
                     title="Выйти (Esc / F)"
                     className="m3-state inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full"
@@ -615,33 +644,34 @@ export function EditorModal({
             </div>
 
             {/* Playback + Crop controls */}
+            {!isFullscreen && (
             <div className="flex w-full flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <button
                   type="button"
                   onClick={togglePlay}
                   aria-label={playing ? "Пауза" : "Воспроизвести"}
-                  className="m3-state inline-flex h-9 items-center gap-1.5 rounded-full px-4 text-[13px] font-semibold"
+                  className="m3-state inline-flex h-8 items-center gap-1.5 rounded-full px-3.5 text-[12.5px] font-semibold"
                   style={{
                     backgroundColor: "var(--md-sys-color-primary)",
                     color: "var(--md-sys-color-on-primary)",
                   }}
                 >
-                  {playing ? <Pause size={15} /> : <Play size={15} fill="currentColor" />}
+                  {playing ? <Pause size={14} /> : <Play size={14} fill="currentColor" />}
                   {playing ? "Пауза" : "Играть"}
                 </button>
                 <span
-                  className="text-[12.5px] tabular-nums"
+                  className="text-[12px] tabular-nums"
                   style={{ color: "var(--md-sys-color-on-surface-variant)" }}
                 >
                   {formatDurationPrecise(currentTime)} / {formatDurationPrecise(duration)}
                 </span>
                 <button
                   type="button"
-                  onClick={() => setIsFullscreen(true)}
+                  onClick={() => setFullscreenMode(true)}
                   title="На весь экран (F или двойной клик)"
                   aria-label="Открыть предпросмотр на весь экран"
-                  className="m3-state inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-[12.5px] font-medium"
+                  className="m3-state inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium"
                   style={{
                     backgroundColor: "var(--md-sys-color-surface-container-high)",
                     color: "var(--md-sys-color-on-surface)",
@@ -657,7 +687,7 @@ export function EditorModal({
                 <button
                   type="button"
                   onClick={() => setCropActive((v) => !v)}
-                  className="m3-state inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-[12.5px] font-medium"
+                  className="m3-state inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium"
                   style={{
                     backgroundColor: cropActive
                       ? "var(--md-sys-color-secondary-container)"
@@ -683,8 +713,11 @@ export function EditorModal({
                 )}
               </div>
             </div>
+            )}
           </div>
 
+          {!isFullscreen && (
+          <>
           {/* Trim Timeline */}
           <TrimTimeline
             duration={duration}
@@ -810,125 +843,125 @@ export function EditorModal({
             </div>
           </div>
 
-          {/* Action buttons */}
-          <div className="flex flex-wrap items-center gap-2">
+          {/* Action buttons (compact single row) */}
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               disabled={busyAction !== null}
               onClick={() => void runExport("discord")}
-              className="m3-state inline-flex h-9 items-center gap-2 rounded-full px-4 text-[13px] font-semibold"
+              className="m3-state inline-flex h-8 items-center gap-1 whitespace-nowrap rounded-full px-2.5 text-[11.5px] font-semibold"
               style={{
                 backgroundColor: "var(--md-sys-color-primary)",
                 color: "var(--md-sys-color-on-primary)",
               }}
             >
-              <MessageSquareShare size={15} />
+              <MessageSquareShare size={13} />
               {busyAction === "discord"
                 ? "Кодирование…"
-                : `В Discord (≤ ${String(discordLimitMb).replace(".", ",")} МБ)`}
+                : `Discord (≤${String(discordLimitMb).replace(".", ",")})`}
             </button>
 
             <button
               type="button"
               disabled={busyAction !== null}
               onClick={() => void runExport("telegram")}
-              className="m3-state inline-flex h-9 items-center gap-2 rounded-full px-4 text-[13px] font-semibold"
+              className="m3-state inline-flex h-8 items-center gap-1 whitespace-nowrap rounded-full px-2.5 text-[11.5px] font-semibold"
               style={{
                 backgroundColor: "var(--md-sys-color-primary-container)",
                 color: "var(--md-sys-color-on-primary-container)",
               }}
             >
-              <Send size={14} />
-              {busyAction === "telegram" ? "Кодирование…" : "В Telegram"}
+              <Send size={12} />
+              {busyAction === "telegram" ? "Кодирование…" : "Telegram"}
             </button>
 
             <button
               type="button"
               disabled={busyAction !== null}
               onClick={() => void runExport("copy")}
-              className="m3-state inline-flex h-9 items-center gap-1.5 rounded-full border px-3.5 text-[12.5px] font-medium"
+              className="m3-state inline-flex h-8 items-center gap-1 whitespace-nowrap rounded-full border px-2.5 text-[11.5px] font-medium"
               style={{
                 backgroundColor: "var(--md-sys-color-surface-container-high)",
                 borderColor: "var(--md-sys-color-outline-variant)",
                 color: "var(--md-sys-color-on-surface)",
               }}
             >
-              <Copy size={14} />
-              {busyAction === "copy" ? "Подготовка…" : "Копировать файл"}
+              <Copy size={12} />
+              {busyAction === "copy" ? "Подготовка…" : "Копировать"}
             </button>
 
             <button
               type="button"
               disabled={busyAction !== null}
               onClick={() => void runExport("save_new")}
-              className="m3-state inline-flex h-9 items-center gap-1.5 rounded-full border px-3.5 text-[12.5px] font-medium"
+              className="m3-state inline-flex h-8 items-center gap-1 whitespace-nowrap rounded-full border px-2.5 text-[11.5px] font-medium"
               style={{
                 backgroundColor: "var(--md-sys-color-surface-container-high)",
                 borderColor: "var(--md-sys-color-outline-variant)",
                 color: "var(--md-sys-color-on-surface)",
               }}
             >
-              <Save size={14} />
-              {busyAction === "save_new" ? "Сохранение…" : "Сохранить как новый клип"}
+              <Save size={12} />
+              {busyAction === "save_new" ? "Сохранение…" : "Новый клип"}
             </button>
 
             <button
               type="button"
               disabled={busyAction !== null}
               onClick={() => void handleCaptureFrame()}
-              className="m3-state inline-flex h-9 items-center gap-1.5 rounded-full border px-3.5 text-[12.5px] font-medium"
+              className="m3-state inline-flex h-8 items-center gap-1 whitespace-nowrap rounded-full border px-2.5 text-[11.5px] font-medium"
               style={{
                 backgroundColor: "var(--md-sys-color-surface-container-high)",
                 borderColor: "var(--md-sys-color-outline-variant)",
                 color: "var(--md-sys-color-on-surface)",
               }}
             >
-              <Camera size={14} />
-              Снять кадр
+              <Camera size={12} />
+              Кадр
             </button>
 
             <button
               type="button"
               disabled={busyAction !== null}
               onClick={() => void runExport("gif")}
-              className="m3-state inline-flex h-9 items-center gap-1.5 rounded-full border px-3.5 text-[12.5px] font-medium"
+              className="m3-state inline-flex h-8 items-center gap-1 whitespace-nowrap rounded-full border px-2.5 text-[11.5px] font-medium"
               style={{
                 backgroundColor: "var(--md-sys-color-surface-container-high)",
                 borderColor: "var(--md-sys-color-outline-variant)",
                 color: "var(--md-sys-color-on-surface)",
               }}
             >
-              <Film size={14} />
-              {busyAction === "gif" ? "Создание GIF…" : "В GIF"}
+              <Film size={12} />
+              {busyAction === "gif" ? "GIF…" : "GIF"}
             </button>
 
             <button
               type="button"
               disabled={busyAction !== null}
               onClick={() => void handleCompressInPlace()}
-              className="m3-state inline-flex h-9 items-center gap-1.5 rounded-full border px-3.5 text-[12.5px] font-medium"
+              className="m3-state inline-flex h-8 items-center gap-1 whitespace-nowrap rounded-full border px-2.5 text-[11.5px] font-medium"
               style={{
                 backgroundColor: "var(--md-sys-color-surface-container-high)",
                 borderColor: "var(--md-sys-color-outline-variant)",
                 color: "var(--md-sys-color-on-surface)",
               }}
             >
-              <Shrink size={14} />
-              {busyAction === "compress" ? "Сжатие…" : "Сжать исходник"}
+              <Shrink size={12} />
+              {busyAction === "compress" ? "Сжатие…" : "Сжать"}
             </button>
 
             <button
               type="button"
               onClick={() => void ipc.openClipFolder(clip.id)}
-              className="m3-state inline-flex h-9 items-center gap-1.5 rounded-full border px-3.5 text-[12.5px] font-medium"
+              className="m3-state inline-flex h-8 items-center gap-1 whitespace-nowrap rounded-full border px-2.5 text-[11.5px] font-medium"
               style={{
                 backgroundColor: "transparent",
                 borderColor: "var(--md-sys-color-outline-variant)",
                 color: "var(--md-sys-color-on-surface-variant)",
               }}
             >
-              <FolderOpen size={14} />
-              В папке
+              <FolderOpen size={12} />
+              Папка
             </button>
 
             <button
@@ -937,16 +970,18 @@ export function EditorModal({
                 onDelete(clip);
                 onClose();
               }}
-              className="m3-state ml-auto inline-flex h-9 items-center gap-1.5 rounded-full px-3.5 text-[12.5px] font-medium"
+              className="m3-state ml-auto inline-flex h-8 items-center gap-1 whitespace-nowrap rounded-full px-2.5 text-[11.5px] font-medium"
               style={{
                 backgroundColor: "rgba(140, 29, 24, 0.35)",
                 color: "var(--md-sys-color-error)",
               }}
             >
-              <Trash2 size={14} />
+              <Trash2 size={12} />
               Удалить
             </button>
           </div>
+          </>
+          )}
         </div>
       </div>
     </div>

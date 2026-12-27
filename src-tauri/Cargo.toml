@@ -1,6 +1,6 @@
 [package]
 name = "ouclip"
-version = "1.3.0"
+version = "1.4.0"
 description = "ouClip — lightweight Windows Instant Replay and screen recorder"
 authors = ["oulan1 <neketke24@gmail.com>"]
 edition = "2021"

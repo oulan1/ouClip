@@ -43,6 +43,21 @@ pub enum ResolutionPref {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+pub enum MicDenoise {
+    Off,
+    Light,
+    Medium,
+    Strong,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MicPreviewResult {
+    pub raw_url: String,
+    pub filtered_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum ClipKind {
     Replay,
     Manual,
@@ -65,6 +80,7 @@ pub struct AppConfig {
     pub mic_device_id: Option<String>,
     pub default_system_volume: f32,
     pub default_mic_volume: f32,
+    pub mic_denoise: MicDenoise,
     pub no_duplicate_replay: bool,
     pub show_overlay: bool,
     pub replay_hotkey: String,
@@ -104,6 +120,7 @@ impl Default for AppConfig {
             mic_device_id: None,
             default_system_volume: 1.0,
             default_mic_volume: 1.0,
+            mic_denoise: MicDenoise::Off,
             no_duplicate_replay: true,
             show_overlay: true,
             replay_hotkey: "Alt+F10".to_string(),
