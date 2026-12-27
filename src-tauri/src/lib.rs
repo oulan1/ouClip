@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use sysinfo::detect_total_ram_mb;
 use tauri::{Emitter, Manager, WindowEvent};
-use tray::{build_tray, update_tray_labels};
+use tray::{build_tray, update_tray_labels, TrayHandles};
 use updater::{check_latest_release, CURRENT_VERSION};
 use win32::{apply_overlay_win32_flags, position_overlay_bottom_right};
 

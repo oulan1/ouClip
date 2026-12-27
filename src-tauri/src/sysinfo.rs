@@ -234,7 +234,7 @@ pub fn detect_monitors() -> Vec<MonitorInfo> {
             {
                 continue;
             }
-            let pos = unsafe { dm.Anonymous1.Anonymous2.dmPosition };
+            let pos = dm.Anonymous1.Anonymous2.dmPosition;
             let end = dd
                 .DeviceName
                 .iter()
