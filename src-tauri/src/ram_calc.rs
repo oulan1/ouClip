@@ -36,7 +36,7 @@ pub fn estimate_video_mbps(
     manual_mbps: u32,
 ) -> f32 {
     if matches!(preset, QualityPreset::Custom) {
-        return (manual_mbps.clamp(2, 120)) as f32;
+        return (manual_mbps.clamp(2, 200)) as f32;
     }
 
     let pixels = (width as f64) * (height as f64);
@@ -48,7 +48,7 @@ pub fn estimate_video_mbps(
     };
 
     let res_factor = (pixels / (1920.0 * 1080.0)).powf(0.82).clamp(0.45, 3.0);
-    let fps_factor = (fps as f64 / 60.0).powf(0.68).clamp(0.55, 1.85);
+    let fps_factor = (fps as f64 / 60.0).powf(0.68).clamp(0.55, 2.85);
 
     let codec_factor = match (codec, compress_lossless) {
         (CodecPref::H264, false) => 1.0,
@@ -59,7 +59,7 @@ pub fn estimate_video_mbps(
         (CodecPref::Auto, false) => 0.92,
     };
 
-    (base_1080p60 * res_factor * fps_factor * codec_factor).clamp(2.5, 120.0) as f32
+    (base_1080p60 * res_factor * fps_factor * codec_factor).clamp(2.5, 200.0) as f32
 }
 
 pub fn estimate_ram_usage(
@@ -241,6 +241,17 @@ mod tests {
         let (low_kbps, low_h) = compute_discord_video_kbps(180.0, 9.5, 96);
         assert!(low_kbps < 500);
         assert_eq!(low_h, Some(480));
+    }
+
+    #[test]
+    fn test_ram_estimate_supports_240_fps() {
+        let mut cfg = AppConfig::default();
+        cfg.buffer_seconds = 60;
+        cfg.fps = 120;
+        let f120 = estimate_ram_usage(&cfg, 2560, 1440, 32768);
+        cfg.fps = 240;
+        let f240 = estimate_ram_usage(&cfg, 2560, 1440, 32768);
+        assert!(f240.estimated_mb > f120.estimated_mb);
     }
 
     #[test]

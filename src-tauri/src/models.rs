@@ -164,6 +164,8 @@ pub struct MonitorInfo {
     pub offset_x: i32,
     pub offset_y: i32,
     pub is_primary: bool,
+    pub hdr_enabled: bool,
+    pub sdr_white_nits: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

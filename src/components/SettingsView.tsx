@@ -39,7 +39,7 @@ interface SettingsViewProps {
 }
 
 const BUFFER_OPTIONS = [15, 30, 60, 90, 120, 180, 300];
-const FPS_OPTIONS = [30, 60, 120];
+const FPS_OPTIONS = [30, 60, 120, 144, 165, 240];
 const DISCORD_PRESETS = [9.5, 19.5, 49];
 
 export function SettingsView({
@@ -173,6 +173,17 @@ export function SettingsView({
                   >
                     {hardware.monitors[0].width}×{hardware.monitors[0].height} @{" "}
                     {hardware.monitors[0].refresh_hz} Гц
+                  </span>
+                )}
+                {hardware.monitors[0]?.hdr_enabled && (
+                  <span
+                    className="rounded-full px-2.5 py-0.5 font-medium"
+                    style={{
+                      backgroundColor: "rgba(208,188,255,0.16)",
+                      color: "var(--md-sys-color-primary)",
+                    }}
+                  >
+                    HDR → SDR ({hardware.monitors[0].sdr_white_nits} нит)
                   </span>
                 )}
               </div>
@@ -318,13 +329,13 @@ export function SettingsView({
             <SettingRow
               title="Частота кадров (FPS)"
               control={
-                <div className="flex gap-1">
+                  <div className="flex flex-wrap justify-end gap-1">
                   {FPS_OPTIONS.map((f) => (
                     <button
                       key={f}
                       type="button"
                       onClick={() => patch({ fps: f })}
-                      className="m3-state h-8 rounded-full border px-3 text-[12.5px] font-medium"
+                      className="m3-state h-8 rounded-full border px-2.5 text-[12px] font-medium tabular-nums"
                       style={{
                         backgroundColor:
                           config.fps === f
@@ -340,10 +351,10 @@ export function SettingsView({
                             : "var(--md-sys-color-outline-variant)",
                       }}
                     >
-                      {f} FPS
+                      {f}
                     </button>
                   ))}
-                </div>
+                  </div>
               }
             />
 
@@ -387,10 +398,10 @@ export function SettingsView({
                       <input
                         type="number"
                         min={2}
-                        max={120}
+                        max={200}
                         value={config.manual_bitrate_mbps}
                         onChange={(e) =>
-                          patch({ manual_bitrate_mbps: Math.max(2, Math.min(120, Number(e.target.value) || 12)) })
+                          patch({ manual_bitrate_mbps: Math.max(2, Math.min(200, Number(e.target.value) || 12)) })
                         }
                         className="w-16 rounded-[10px] border px-2 py-1.5 text-center text-[13px] outline-none"
                         style={{

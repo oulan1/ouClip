@@ -203,6 +203,8 @@ const MOCK_HW: HardwareInfo = {
       offset_x: 0,
       offset_y: 0,
       is_primary: true,
+      hdr_enabled: true,
+      sdr_white_nits: 360,
     },
   ],
   supported_encoders: ["av1_nvenc", "hevc_nvenc", "h264_nvenc", "libx264"],

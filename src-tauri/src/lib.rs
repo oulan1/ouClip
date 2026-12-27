@@ -43,7 +43,9 @@ pub fn run() {
     let config_path = app_data.join("config.json");
     let bin_dir = app_data.join("bin");
     let cache_dir = app_data.join("cache");
+    let shader_dir = app_data.join("shaders");
     let _ = std::fs::create_dir_all(&app_data);
+    let _ = std::fs::create_dir_all(&shader_dir);
 
     let cfg = load_config(&config_path);
     let clips_dir = PathBuf::from(&cfg.clips_dir);
@@ -95,6 +97,7 @@ pub fn run() {
                 ff_ver,
                 encs,
                 total_ram_mb,
+                shader_dir.clone(),
             );
 
             let state = Arc::new(AppState {

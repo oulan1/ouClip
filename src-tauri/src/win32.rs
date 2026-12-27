@@ -4,12 +4,16 @@ use tauri::{PhysicalPosition, WebviewWindow};
 #[cfg(windows)]
 pub fn apply_overlay_win32_flags(window: &WebviewWindow) -> Result<(), String> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use tauri::window::Color;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, SetWindowDisplayAffinity, SetWindowLongPtrW, GWL_EXSTYLE,
-        WDA_EXCLUDEFROMCAPTURE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TRANSPARENT,
+        WDA_EXCLUDEFROMCAPTURE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     };
+
+    // Keep WebView2 backing surface fully transparent (eliminates black rectangle behind overlay pill).
+    let _ = window.set_background_color(Some(Color(0, 0, 0, 0)));
+    let _ = window.set_ignore_cursor_events(true);
 
     let handle = window
         .window_handle()
@@ -23,12 +27,10 @@ pub fn apply_overlay_win32_flags(window: &WebviewWindow) -> Result<(), String> {
         // 1. Completely exclude overlay from replays, recordings, screenshots, OBS & Discord share.
         let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
 
-        // 2. Click-through, never steals focus, hidden from Alt+Tab.
+        // 2. Never steal focus, hide from Alt+Tab, click-through without forcing WS_EX_LAYERED
+        // (WS_EX_LAYERED can break WebView2 DirectComposition per-pixel alpha on Windows 11).
         let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let flags = (WS_EX_LAYERED.0
-            | WS_EX_TRANSPARENT.0
-            | WS_EX_NOACTIVATE.0
-            | WS_EX_TOOLWINDOW.0) as isize;
+        let flags = (WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0) as isize;
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, current | flags);
     }
 
@@ -45,8 +47,8 @@ pub fn position_overlay_bottom_right(window: &WebviewWindow) {
         let scale = monitor.scale_factor();
         let size = monitor.size();
         let pos = monitor.position();
-        let win_w = (300.0 * scale) as i32;
-        let win_h = (76.0 * scale) as i32;
+        let win_w = (310.0 * scale) as i32;
+        let win_h = (74.0 * scale) as i32;
         let margin_x = (24.0 * scale) as i32;
         let margin_y = (56.0 * scale) as i32; // above Windows taskbar
         let x = pos.x + size.width as i32 - win_w - margin_x;

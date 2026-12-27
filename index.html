@@ -8,6 +8,13 @@
     />
     <title>ouClip</title>
     <link rel="icon" type="image/svg+xml" href="/logo.svg" />
+    <script>
+      if (location.search.includes("window=overlay")) {
+        document.documentElement.classList.add("overlay-mode");
+        document.documentElement.classList.remove("dark");
+        document.documentElement.style.background = "transparent";
+      }
+    </script>
   </head>
   <body>
     <div id="root"></div>

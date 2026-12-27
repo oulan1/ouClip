@@ -74,6 +74,8 @@ export interface MonitorInfo {
   offset_x: number;
   offset_y: number;
   is_primary: boolean;
+  hdr_enabled: boolean;
+  sdr_white_nits: number;
 }
 
 export interface RecommendedSettings {

@@ -269,12 +269,46 @@ struct RuntimeFlags {
     pipe_seq: AtomicU64,
 }
 
+pub fn probe_has_libplacebo(ffmpeg: &Path) -> bool {
+    silent_cmd(ffmpeg)
+        .args(["-hide_banner", "-filters"])
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).contains("libplacebo"))
+        .unwrap_or(false)
+}
+
+/// Writes an mpv-compatible GLSL hook shader for libplacebo that converts Windows linear scRGB
+/// (`1.0 = 80 nits`, SDR white = `sdr_white_scale`) to crisp SDR `[0..1]` with gentle highlight rolloff.
+/// Uses a bare filename so ffmpeg filter parsing is immune to Windows drive colons and Unicode paths.
+pub fn write_hdr_shader(shader_dir: &Path, sdr_white_scale: f32) -> Result<&'static str, String> {
+    std::fs::create_dir_all(shader_dir)
+        .map_err(|e| format!("Failed to create shader dir: {e}"))?;
+    let scale = sdr_white_scale.clamp(1.0, 12.5);
+    let inv = 1.0_f32 / scale;
+    let glsl = format!(
+        "//!HOOK MAIN\n\
+         //!BIND HOOKED\n\
+         //!DESC ouClip scRGB HDR to SDR\n\
+         vec4 hook() {{\n\
+             vec4 col = HOOKED_texOff(0);\n\
+             vec3 c = max(col.rgb, vec3(0.0)) * {inv:.6};\n\
+             vec3 soft = c / (vec3(1.0) + max(c - vec3(1.0), vec3(0.0)) * 0.25);\n\
+             col.rgb = clamp(mix(c, soft, step(vec3(1.0), c)), 0.0, 1.0);\n\
+             return col;\n\
+         }}\n"
+    );
+    let path = shader_dir.join("ouclip_hdr.hook");
+    std::fs::write(&path, glsl).map_err(|e| format!("Failed to write HDR shader: {e}"))?;
+    Ok("ouclip_hdr.hook")
+}
+
 pub struct CaptureEngine {
     app: AppHandle,
     media: Arc<MediaStore>,
     config: Arc<Mutex<AppConfig>>,
     ffmpeg_path: Mutex<Option<PathBuf>>,
     ffmpeg_version: Mutex<Option<String>>,
+    has_libplacebo: Mutex<bool>,
     supported_encoders: Mutex<Vec<String>>,
     active_encoder: Mutex<String>,
     last_error: Mutex<Option<String>>,
@@ -282,13 +316,16 @@ pub struct CaptureEngine {
     ring: Arc<Mutex<RamRingBuffer>>,
     manual: Arc<Mutex<Option<ManualSession>>>,
     current_mode: Mutex<(u32, u32, u32)>, // (w, h, hz)
+    current_hdr: Mutex<(bool, u32)>,       // (hdr_enabled, sdr_white_nits)
     flags: Arc<RuntimeFlags>,
     child: Mutex<Option<Child>>,
     on_state_change: Mutex<Option<Arc<dyn Fn(bool, bool) + Send + Sync>>>,
     total_ram_mb: u64,
+    shader_dir: PathBuf,
 }
 
 impl CaptureEngine {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         app: AppHandle,
         media: Arc<MediaStore>,
@@ -297,9 +334,14 @@ impl CaptureEngine {
         ffmpeg_version: Option<String>,
         supported_encoders: Vec<String>,
         total_ram_mb: u64,
+        shader_dir: PathBuf,
     ) -> Arc<Self> {
         let cfg = config.lock().clone();
         let active_encoder = pick_encoder(&cfg, &supported_encoders);
+        let has_lp = ffmpeg_path
+            .as_deref()
+            .map(probe_has_libplacebo)
+            .unwrap_or(false);
         let max_ram = ((total_ram_mb as f64) * 0.25).clamp(256.0, 6144.0) as u64 * 1024 * 1024;
 
         let engine = Arc::new(Self {
@@ -308,6 +350,7 @@ impl CaptureEngine {
             config,
             ffmpeg_path: Mutex::new(ffmpeg_path),
             ffmpeg_version: Mutex::new(ffmpeg_version),
+            has_libplacebo: Mutex::new(has_lp),
             supported_encoders: Mutex::new(supported_encoders),
             active_encoder: Mutex::new(active_encoder),
             last_error: Mutex::new(None),
@@ -315,6 +358,7 @@ impl CaptureEngine {
             ring: Arc::new(Mutex::new(RamRingBuffer::new(cfg.buffer_seconds, max_ram))),
             manual: Arc::new(Mutex::new(None)),
             current_mode: Mutex::new((2560, 1440, 60)),
+            current_hdr: Mutex::new((false, 80)),
             flags: Arc::new(RuntimeFlags {
                 stop_requested: AtomicBool::new(false),
                 restart_requested: AtomicBool::new(false),
@@ -327,6 +371,7 @@ impl CaptureEngine {
             child: Mutex::new(None),
             on_state_change: Mutex::new(None),
             total_ram_mb,
+            shader_dir,
         });
 
         // Start DXGI resolution/mode change watcher (e.g., CS2 16:9 <-> 4:3).
@@ -343,8 +388,10 @@ impl CaptureEngine {
     pub fn set_ffmpeg(&self, path: PathBuf, version: Option<String>, encoders: Vec<String>) {
         let cfg = self.config.lock().clone();
         let active = pick_encoder(&cfg, &encoders);
+        let has_lp = probe_has_libplacebo(&path);
         *self.ffmpeg_path.lock() = Some(path);
         *self.ffmpeg_version.lock() = version;
+        *self.has_libplacebo.lock() = has_lp;
         *self.supported_encoders.lock() = encoders;
         *self.active_encoder.lock() = active;
         *self.last_error.lock() = None;
@@ -750,10 +797,13 @@ impl CaptureEngine {
             let mon = monitors.get(idx).or_else(|| monitors.first());
             if let Some(m) = mon {
                 let next_mode = (m.width, m.height, m.refresh_hz);
-                let prev = *self.current_mode.lock();
-                if prev != next_mode {
+                let next_hdr = (m.hdr_enabled, m.sdr_white_nits);
+                let prev_mode = *self.current_mode.lock();
+                let prev_hdr = *self.current_hdr.lock();
+                if prev_mode != next_mode || prev_hdr != next_hdr {
                     *self.current_mode.lock() = next_mode;
-                    // Mode switch detected (e.g., 16:9 <-> 4:3 in CS2): settle and restart cleanly.
+                    *self.current_hdr.lock() = next_hdr;
+                    // Mode or HDR state switch detected (e.g., 16:9 <-> 4:3 or Win+Alt+B): restart cleanly.
                     std::thread::sleep(std::time::Duration::from_millis(200));
                     self.restart_pipeline();
                 }
@@ -790,6 +840,15 @@ impl CaptureEngine {
                 continue;
             };
             *self.current_mode.lock() = (mon.width, mon.height, mon.refresh_hz);
+            *self.current_hdr.lock() = (mon.hdr_enabled, mon.sdr_white_nits);
+
+            let has_lp = *self.has_libplacebo.lock();
+            let hdr_shader_file = if mon.hdr_enabled && has_lp {
+                let scale = (mon.sdr_white_nits as f32 / 80.0).clamp(1.0, 12.5);
+                write_hdr_shader(&self.shader_dir, scale).ok()
+            } else {
+                None
+            };
 
             let encoder = pick_encoder(&cfg, &self.supported_encoders.lock());
             *self.active_encoder.lock() = encoder.clone();
@@ -821,12 +880,19 @@ impl CaptureEngine {
                 mon.index,
                 mon.width,
                 mon.height,
+                mon.hdr_enabled,
+                mon.sdr_white_nits,
+                hdr_shader_file,
                 &encoder,
                 &sys_pipe_name,
                 if with_mic { Some(&mic_pipe_name) } else { None },
             );
 
-            let spawned = silent_cmd(&ffmpeg)
+            let mut cmd = silent_cmd(&ffmpeg);
+            if hdr_shader_file.is_some() {
+                cmd.current_dir(&self.shader_dir);
+            }
+            let spawned = cmd
                 .args(&args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -969,16 +1035,20 @@ impl CaptureEngine {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_capture_args(
     cfg: &AppConfig,
     monitor_index: u32,
     mon_w: u32,
     mon_h: u32,
+    hdr_enabled: bool,
+    sdr_white_nits: u32,
+    hdr_shader_file: Option<&str>,
     encoder: &str,
     sys_pipe: &str,
     mic_pipe: Option<&str>,
 ) -> Vec<String> {
-    let fps = cfg.fps.clamp(15, 120);
+    let fps = cfg.fps.clamp(15, 240);
     let (target_w, target_h) = resolve_target_dimensions(mon_w, mon_h, &cfg.resolution);
     let is_non_16x9 = (mon_w as f64 / mon_h.max(1) as f64) < 1.6;
 
@@ -997,7 +1067,35 @@ fn build_capture_args(
         (target_w, target_h, target_w != mon_w || target_h != mon_h)
     };
 
-    let vf = if needs_scale {
+    let ddagrab_input = if hdr_enabled {
+        format!("ddagrab=output_idx={monitor_index}:framerate={fps}:dup_frames=0:output_fmt=16bit")
+    } else {
+        format!("ddagrab=output_idx={monitor_index}:framerate={fps}:dup_frames=0")
+    };
+
+    let vf = if hdr_enabled {
+        if let Some(shader) = hdr_shader_file {
+            // Pass rgbaf16le directly into libplacebo (NO hwupload!) so swscale never clamps HDR > 1.0.
+            let size_opt = if needs_scale {
+                format!(":w={out_w}:h={out_h}")
+            } else {
+                String::new()
+            };
+            format!(
+                "hwdownload,format=rgbaf16le,libplacebo=custom_shader_path={shader}:tonemapping=clip:peak_detect=0{size_opt}:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=nv12,setsar=1:1"
+            )
+        } else {
+            let npl = sdr_white_nits.clamp(80, 1000);
+            let scale_part = if needs_scale {
+                format!(",scale={out_w}:{out_h}:flags=fast_bilinear")
+            } else {
+                String::new()
+            };
+            format!(
+                "hwdownload,format=rgbaf16le,format=gbrpf32le,zscale=t=linear:npl={npl},tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv{scale_part},setsar=1:1,format=nv12"
+            )
+        }
+    } else if needs_scale {
         format!("hwdownload,format=bgra,scale={out_w}:{out_h}:flags=fast_bilinear,setsar=1:1,format=nv12")
     } else {
         "setsar=1:1".to_string()
@@ -1010,7 +1108,7 @@ fn build_capture_args(
         "-f".to_string(),
         "lavfi".to_string(),
         "-i".to_string(),
-        format!("ddagrab=output_idx={monitor_index}:framerate={fps}:dup_frames=0"),
+        ddagrab_input,
         // Track 0: System loopback raw PCM
         "-thread_queue_size".to_string(),
         "512".to_string(),
@@ -1069,9 +1167,23 @@ fn build_capture_args(
 
     match encoder {
         "av1_nvenc" | "hevc_nvenc" | "h264_nvenc" => {
-            args.extend(["-bf".to_string(), "0".to_string(), "-forced-idr".to_string(), "1".to_string(), "-preset".to_string(), "p4".to_string()]);
+            let preset = if fps >= 180 {
+                "p1"
+            } else if fps >= 120 {
+                "p2"
+            } else {
+                "p4"
+            };
+            args.extend([
+                "-bf".to_string(),
+                "0".to_string(),
+                "-forced-idr".to_string(),
+                "1".to_string(),
+                "-preset".to_string(),
+                preset.to_string(),
+            ]);
             if matches!(cfg.quality_preset, QualityPreset::Custom) {
-                let kbps = cfg.manual_bitrate_mbps.clamp(2, 120) * 1000;
+                let kbps = cfg.manual_bitrate_mbps.clamp(2, 200) * 1000;
                 args.extend([
                     "-rc".to_string(),
                     "vbr".to_string(),
@@ -1109,6 +1221,18 @@ fn build_capture_args(
             args.extend(["-b:v".to_string(), format!("{kbps}k")]);
         }
     }
+
+    // Explicitly tag SDR BT.709 color space so players (WebView2, Discord, Telegram, VLC) render accurate colors.
+    args.extend([
+        "-color_primaries".to_string(),
+        "bt709".to_string(),
+        "-color_trc".to_string(),
+        "bt709".to_string(),
+        "-colorspace".to_string(),
+        "bt709".to_string(),
+        "-color_range".to_string(),
+        "tv".to_string(),
+    ]);
 
     // Audio tracks metadata + encoding
     args.extend([
