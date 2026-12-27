@@ -260,6 +260,7 @@ export const ipc = {
       whats_new_notes:
         "- Первый релиз ouClip\n- Аппаратный захват ddagrab + AV1 NVENC\n- Умный кольцевой буфер в ОЗУ\n- Невидимый Win32-оверлей",
       server_port: 0,
+      hotkey_warnings: [],
     };
   },
 
@@ -313,6 +314,11 @@ export const ipc = {
 
   async saveConfig(config: AppConfig): Promise<string[]> {
     if (isTauriEnv()) return invoke<string[]>("save_config", { config });
+    return [];
+  },
+
+  async setHotkeysPaused(paused: boolean): Promise<string[]> {
+    if (isTauriEnv()) return invoke<string[]>("set_hotkeys_paused", { paused });
     return [];
   },
 

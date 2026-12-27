@@ -281,6 +281,7 @@ pub struct BootstrapPayload {
     pub whats_new_version: String,
     pub whats_new_notes: String,
     pub server_port: u16,
+    pub hotkey_warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

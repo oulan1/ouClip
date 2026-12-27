@@ -118,6 +118,45 @@ pub fn update_tray_labels(handles: &TrayHandles, recording: bool, buffer_active:
     });
 }
 
+/// Normalizes human-friendly hotkey strings (e.g. `Ctrl+Shift+R`, `Win+F10`, `Alt+0`)
+/// to canonical `global-hotkey` / `Shortcut::from_str` format (`Control+Shift+KeyR`, `Super+F10`, `Alt+Digit0`).
+pub fn normalize_shortcut_str(raw: &str) -> String {
+    let parts: Vec<&str> = raw.split('+').map(|p| p.trim()).filter(|p| !p.is_empty()).collect();
+    let len = parts.len();
+    parts
+        .into_iter()
+        .enumerate()
+        .map(|(idx, p)| {
+            let low = p.to_ascii_lowercase();
+            let is_last = idx + 1 == len;
+            if !is_last {
+                return match low.as_str() {
+                    "ctrl" | "control" => "Control".to_string(),
+                    "alt" | "option" => "Alt".to_string(),
+                    "shift" => "Shift".to_string(),
+                    "win" | "meta" | "super" | "cmd" => "Super".to_string(),
+                    _ => p.to_string(),
+                };
+            }
+            if p.len() == 1 {
+                let ch = p.chars().next().unwrap();
+                if ch.is_ascii_alphabetic() {
+                    return format!("Key{}", ch.to_ascii_uppercase());
+                }
+                if ch.is_ascii_digit() {
+                    return format!("Digit{ch}");
+                }
+            }
+            p.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+pub fn unregister_all_hotkeys(app: &AppHandle) {
+    let _ = app.global_shortcut().unregister_all();
+}
+
 pub fn register_hotkeys(
     app: &AppHandle,
     cfg: &AppConfig,
@@ -137,11 +176,11 @@ pub fn register_hotkeys(
     ];
 
     for (label, raw, cb) in entries {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        let normalized = normalize_shortcut_str(raw);
+        if normalized.is_empty() {
             continue;
         }
-        match trimmed.parse::<Shortcut>() {
+        match normalized.parse::<Shortcut>() {
             Ok(shortcut) => {
                 let cb_clone = cb.clone();
                 if let Err(e) = gs.on_shortcut(shortcut, move |_app, _sc, event| {
@@ -149,12 +188,33 @@ pub fn register_hotkeys(
                         cb_clone();
                     }
                 }) {
-                    warnings.push(format!("{label} ({trimmed}): {e}"));
+                    let msg = e.to_string();
+                    if msg.to_lowercase().contains("already") || msg.to_lowercase().contains("register") {
+                        warnings.push(format!(
+                            "{label} ({raw}): комбинация занята другой программой (например, NVIDIA Overlay)"
+                        ));
+                    } else {
+                        warnings.push(format!("{label} ({raw}): {msg}"));
+                    }
                 }
             }
-            Err(e) => warnings.push(format!("{label} ({trimmed}): неверный хоткей ({e})")),
+            Err(e) => warnings.push(format!("{label} ({raw}): некорректный формат ({e})")),
         }
     }
 
     warnings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normalize_shortcut_str() {
+        assert_eq!(normalize_shortcut_str("Ctrl+Shift+F10"), "Control+Shift+F10");
+        assert_eq!(normalize_shortcut_str("win + alt + R"), "Super+Alt+KeyR");
+        assert_eq!(normalize_shortcut_str("Ctrl+0"), "Control+Digit0");
+        assert_eq!(normalize_shortcut_str("Alt+F10"), "Alt+F10");
+        assert_eq!(normalize_shortcut_str("F8"), "F8");
+    }
 }

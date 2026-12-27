@@ -115,6 +115,7 @@ pub fn run() {
                 last_deleted: Mutex::new(None),
                 total_ram_mb,
                 clips_dir_mirror: clips_dir_mirror.clone(),
+                hotkey_warnings: Mutex::new(Vec::new()),
             });
 
             // CRITICAL: Register state FIRST so early frontend bootstrap() IPC calls never fail!
@@ -152,8 +153,9 @@ pub fn run() {
                 });
             }
 
-            // Register global hotkeys.
-            let _ = state.rebind_hotkeys(&handle);
+            // Register global hotkeys and record any conflicts (e.g. NVIDIA Overlay owning Alt+F10).
+            let hk_warnings = state.rebind_hotkeys(&handle);
+            *state.hotkey_warnings.lock() = hk_warnings;
 
             // Probe hardware encoders on a background thread so UI launches instantaneously,
             // then start Instant Replay buffer automatically once encoders are verified.
@@ -208,6 +210,7 @@ pub fn run() {
             commands::get_audio_devices,
             commands::estimate_ram,
             commands::save_config,
+            commands::set_hotkeys_paused,
             commands::trigger_save_replay,
             commands::trigger_toggle_record,
             commands::trigger_toggle_buffer,

@@ -30,6 +30,7 @@ pub struct AppState {
     pub last_deleted: Mutex<Option<ClipMeta>>,
     pub total_ram_mb: u64,
     pub clips_dir_mirror: Arc<Mutex<String>>,
+    pub hotkey_warnings: Mutex<Vec<String>>,
 }
 
 impl AppState {
@@ -60,7 +61,7 @@ impl AppState {
         let cap1 = self.capture.clone();
         let cap2 = self.capture.clone();
         let cap3 = self.capture.clone();
-        register_hotkeys(
+        let warnings = register_hotkeys(
             app,
             &cfg,
             Arc::new(move || cap1.save_replay()),
@@ -70,7 +71,9 @@ impl AppState {
             Arc::new(move || {
                 cap3.toggle_buffer();
             }),
-        )
+        );
+        *self.hotkey_warnings.lock() = warnings.clone();
+        warnings
     }
 }
 
@@ -109,6 +112,21 @@ pub fn bootstrap(state: State<'_, Arc<AppState>>) -> BootstrapPayload {
         whats_new_version: wn_ver,
         whats_new_notes: notes,
         server_port: state.media.server_port(),
+        hotkey_warnings: state.hotkey_warnings.lock().clone(),
+    }
+}
+
+#[tauri::command]
+pub fn set_hotkeys_paused(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    paused: bool,
+) -> Vec<String> {
+    if paused {
+        crate::tray::unregister_all_hotkeys(&app);
+        Vec::new()
+    } else {
+        state.rebind_hotkeys(&app)
     }
 }
 

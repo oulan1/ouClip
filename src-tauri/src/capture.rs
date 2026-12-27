@@ -286,15 +286,14 @@ pub fn write_hdr_shader(shader_dir: &Path, sdr_white_scale: f32) -> Result<&'sta
     let scale = sdr_white_scale.clamp(1.0, 12.5);
     let inv = 1.0_f32 / scale;
     let glsl = format!(
-        "//!HOOK MAIN\n\
+        "//!HOOK NATIVE\n\
          //!BIND HOOKED\n\
-         //!DESC ouClip scRGB HDR to SDR\n\
+         //!DESC ouClip scRGB HDR to SDR (opaque alpha, cursor-safe)\n\
          vec4 hook() {{\n\
              vec4 col = HOOKED_texOff(0);\n\
              vec3 c = max(col.rgb, vec3(0.0)) * {inv:.6};\n\
              vec3 soft = c / (vec3(1.0) + max(c - vec3(1.0), vec3(0.0)) * 0.25);\n\
-             col.rgb = clamp(mix(c, soft, step(vec3(1.0), c)), 0.0, 1.0);\n\
-             return col;\n\
+             return vec4(clamp(mix(c, soft, step(vec3(1.0), c)), 0.0, 1.0), 1.0);\n\
          }}\n"
     );
     let path = shader_dir.join("ouclip_hdr.hook");

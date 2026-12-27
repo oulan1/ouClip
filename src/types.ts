@@ -180,6 +180,7 @@ export interface BootstrapPayload {
   whats_new_version: string;
   whats_new_notes: string;
   server_port: number;
+  hotkey_warnings: string[];
 }
 
 export interface RamEstimate {

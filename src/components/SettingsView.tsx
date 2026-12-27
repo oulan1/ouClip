@@ -1,14 +1,6 @@
 import { useEffect, useState } from "react";
-import {
-  Cpu,
-  Eye,
-  FolderOpen,
-  HardDrive,
-  RefreshCw,
-  Sparkles,
-  Volume2,
-  Video,
-} from "lucide-react";
+import { AlertTriangle, Cpu, Eye, FolderOpen, HardDrive, RefreshCw, Sparkles, Volume2, Video } from "lucide-react";
+import { HotkeyRecorder } from "./HotkeyRecorder";
 import { formatBufferLabel, humanEncoderLabel } from "../lib/format";
 import { ipc } from "../lib/ipc";
 import { M3Select, M3Switch, SettingRow } from "./M3Controls";
@@ -32,7 +24,9 @@ interface SettingsViewProps {
   audioOutputs: AudioDeviceInfo[];
   audioInputs: AudioDeviceInfo[];
   updateInfo: UpdateInfo | null;
+  hotkeyWarnings: string[];
   onUpdateConfig: (next: AppConfig) => void;
+  onUpdateHotkeys: (next: AppConfig) => void;
   onCheckUpdates: () => Promise<void>;
   onOpenWhatsNew: () => void;
   onToast: (text: string, tone?: "default" | "success" | "error") => void;
@@ -49,7 +43,9 @@ export function SettingsView({
   audioOutputs,
   audioInputs,
   updateInfo,
+  hotkeyWarnings,
   onUpdateConfig,
+  onUpdateHotkeys,
   onCheckUpdates,
   onOpenWhatsNew,
   onToast,
@@ -663,56 +659,61 @@ export function SettingsView({
               }
             />
 
-            <SettingRow
-              title="Глобальные хоткеи"
-              description="Формат: Alt+F10, Ctrl+Shift+S и т.д."
-              control={
-                <div className="flex flex-wrap justify-end gap-2 text-[12px]">
-                  <label className="flex items-center gap-1.5 text-[#CAC4D0]">
-                    Откат
-                    <input
-                      type="text"
-                      value={config.replay_hotkey}
-                      onChange={(e) => patch({ replay_hotkey: e.target.value })}
-                      className="w-24 rounded-[10px] border px-2 py-1 text-center text-[12px] outline-none"
-                      style={{
-                        backgroundColor: "var(--md-sys-color-surface-container-high)",
-                        borderColor: "var(--md-sys-color-outline-variant)",
-                        color: "var(--md-sys-color-on-surface)",
-                      }}
-                    />
-                  </label>
-                  <label className="flex items-center gap-1.5 text-[#CAC4D0]">
-                    Запись
-                    <input
-                      type="text"
-                      value={config.record_hotkey}
-                      onChange={(e) => patch({ record_hotkey: e.target.value })}
-                      className="w-24 rounded-[10px] border px-2 py-1 text-center text-[12px] outline-none"
-                      style={{
-                        backgroundColor: "var(--md-sys-color-surface-container-high)",
-                        borderColor: "var(--md-sys-color-outline-variant)",
-                        color: "var(--md-sys-color-on-surface)",
-                      }}
-                    />
-                  </label>
-                  <label className="flex items-center gap-1.5 text-[#CAC4D0]">
-                    Буфер
-                    <input
-                      type="text"
-                      value={config.toggle_buffer_hotkey}
-                      onChange={(e) => patch({ toggle_buffer_hotkey: e.target.value })}
-                      className="w-24 rounded-[10px] border px-2 py-1 text-center text-[12px] outline-none"
-                      style={{
-                        backgroundColor: "var(--md-sys-color-surface-container-high)",
-                        borderColor: "var(--md-sys-color-outline-variant)",
-                        color: "var(--md-sys-color-on-surface)",
-                      }}
-                    />
-                  </label>
+            <div className="py-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div
+                    className="text-[14px] font-medium leading-snug"
+                    style={{ color: "var(--md-sys-color-on-surface)" }}
+                  >
+                    Глобальные хоткеи
+                  </div>
+                  <div
+                    className="mt-0.5 text-[12.5px] leading-snug"
+                    style={{ color: "var(--md-sys-color-on-surface-variant)" }}
+                  >
+                    Нажми кнопку и зажми нужные клавиши (Esc — отмена)
+                  </div>
                 </div>
-              }
-            />
+                <div className="flex flex-wrap justify-end gap-2.5">
+                  <HotkeyRecorder
+                    label="Откат"
+                    value={config.replay_hotkey}
+                    hasConflict={hotkeyWarnings.some((w) => w.startsWith("Откат"))}
+                    onChange={(v) => onUpdateHotkeys({ ...config, replay_hotkey: v })}
+                  />
+                  <HotkeyRecorder
+                    label="Запись"
+                    value={config.record_hotkey}
+                    hasConflict={hotkeyWarnings.some((w) => w.startsWith("Запись"))}
+                    onChange={(v) => onUpdateHotkeys({ ...config, record_hotkey: v })}
+                  />
+                  <HotkeyRecorder
+                    label="Буфер"
+                    value={config.toggle_buffer_hotkey}
+                    hasConflict={hotkeyWarnings.some((w) => w.startsWith("Буфер"))}
+                    onChange={(v) => onUpdateHotkeys({ ...config, toggle_buffer_hotkey: v })}
+                  />
+                </div>
+              </div>
+              {hotkeyWarnings.length > 0 && (
+                <div
+                  className="mt-2.5 space-y-1 rounded-[12px] border px-3.5 py-2 text-[12px]"
+                  style={{
+                    backgroundColor: "rgba(140, 29, 24, 0.24)",
+                    borderColor: "rgba(242, 184, 181, 0.35)",
+                    color: "var(--md-sys-color-error)",
+                  }}
+                >
+                  {hotkeyWarnings.map((w, idx) => (
+                    <div key={idx} className="flex items-center gap-2">
+                      <AlertTriangle size={13} className="shrink-0" />
+                      <span>{w}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
 
             <SettingRow
               title="Папка клипов"

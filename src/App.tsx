@@ -36,6 +36,7 @@ export function App() {
   const [showWhatsNew, setShowWhatsNew] = useState(false);
   const [whatsNewVersion, setWhatsNewVersion] = useState("1.0.0");
   const [whatsNewNotes, setWhatsNewNotes] = useState("");
+  const [hotkeyWarnings, setHotkeyWarnings] = useState<string[]>([]);
 
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const toastSeq = useRef(1);
@@ -81,6 +82,7 @@ export function App() {
         setShowWhatsNew(data.show_whats_new);
         setWhatsNewVersion(data.whats_new_version);
         setWhatsNewNotes(data.whats_new_notes);
+        setHotkeyWarnings(data.hotkey_warnings ?? []);
         setBootError(null);
         setLoading(false);
         return;
@@ -171,11 +173,31 @@ export function App() {
       saveConfigTimer.current = window.setTimeout(async () => {
         try {
           const warnings = await ipc.saveConfig(next);
+          setHotkeyWarnings(warnings);
           for (const w of warnings) pushToast(w, "error");
         } catch (err) {
           pushToast(`Ошибка сохранения настроек: ${err}`, "error");
         }
       }, 180);
+    },
+    [pushToast]
+  );
+
+  const handleUpdateHotkeys = useCallback(
+    async (next: AppConfig) => {
+      setConfig(next);
+      if (saveConfigTimer.current) window.clearTimeout(saveConfigTimer.current);
+      try {
+        const warnings = await ipc.saveConfig(next);
+        setHotkeyWarnings(warnings);
+        if (warnings.length > 0) {
+          pushToast(warnings[0], "error");
+        } else {
+          pushToast("Комбинация сохранена и активна", "success");
+        }
+      } catch (err) {
+        pushToast(`Ошибка сохранения хоткеев: ${err}`, "error");
+      }
     },
     [pushToast]
   );
@@ -373,7 +395,9 @@ export function App() {
             audioOutputs={audioOutputs}
             audioInputs={audioInputs}
             updateInfo={updateInfo}
+            hotkeyWarnings={hotkeyWarnings}
             onUpdateConfig={handleUpdateConfig}
+            onUpdateHotkeys={(next) => void handleUpdateHotkeys(next)}
             onCheckUpdates={handleCheckUpdates}
             onOpenWhatsNew={() => setShowWhatsNew(true)}
             onToast={pushToast}
