@@ -45,9 +45,9 @@ jobs:
         with:
           workspaces: "./src-tauri -> target"
 
-      - name: Check Rust formatting and run unit tests
+      - name: Run Rust unit tests
         working-directory: src-tauri
-        run: cargo test --locked -- --nocapture || cargo test -- --nocapture
+        run: cargo test -- --nocapture
         shell: bash
 
       - name: Build portable Tauri executable
