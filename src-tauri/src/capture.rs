@@ -277,6 +277,85 @@ pub fn probe_has_libplacebo(ffmpeg: &Path) -> bool {
         .unwrap_or(false)
 }
 
+pub fn probe_has_opencl(ffmpeg: &Path) -> bool {
+    let has_filter = silent_cmd(ffmpeg)
+        .args(["-hide_banner", "-filters"])
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).contains("program_opencl"))
+        .unwrap_or(false);
+    if !has_filter {
+        return false;
+    }
+    silent_cmd(ffmpeg)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-init_hw_device",
+            "opencl=ocl:0.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=s=16x16:d=0.04",
+            "-frames:v",
+            "1",
+            "-f",
+            "null",
+            "-",
+        ])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Writes an OpenCL fp16 kernel converting Windows linear scRGB (`rgbaf16le`, `CL_UNORM_INT16`
+/// packed bits) directly to BT.709/sRGB with opaque `alpha = 1.0h` (0x3C00, cursor-safe).
+/// Avoids `libplacebo`'s internal `pl_queue` stalls (700-1200ms freezes) completely.
+pub fn write_hdr_opencl_shader(
+    shader_dir: &Path,
+    sdr_white_scale: f32,
+) -> Result<&'static str, String> {
+    std::fs::create_dir_all(shader_dir)
+        .map_err(|e| format!("Failed to create shader dir: {e}"))?;
+    let scale = sdr_white_scale.clamp(1.0, 12.5);
+    let inv = 1.0_f32 / scale;
+    let cl = format!(
+        "inline float h2f(uint h) {{\n\
+             uint s = (h >> 15) & 1u;\n\
+             uint e = (h >> 10) & 31u;\n\
+             uint m = h & 1023u;\n\
+             uint f = (e == 0u) ? (s << 31) : (e == 31u ? ((s << 31) | 0x7F800000u | (m << 13)) : ((s << 31) | ((e + 112u) << 23) | (m << 13)));\n\
+             return as_float(f);\n\
+         }}\n\
+         inline uint f2h(float val) {{\n\
+             val = clamp(val, 0.0f, 1.0f);\n\
+             uint f = as_uint(val);\n\
+             int e = (int)((f >> 23) & 0xFFu) - 112;\n\
+             if (e <= 0) return 0u;\n\
+             if (e >= 31) return 0x3C00u;\n\
+             return ((uint)e << 10) | ((f & 0x7FFFFFu) >> 13);\n\
+         }}\n\
+         inline float tm(float v) {{\n\
+             float c = max(v, 0.0f) * {inv:.6}f;\n\
+             if (c > 1.0f) c = c / (1.0f + (c - 1.0f) * 0.25f);\n\
+             c = clamp(c, 0.0f, 1.0f);\n\
+             return clamp(c <= 0.0031308f ? c * 12.92f : 1.055f * native_powr(c, 0.4166667f) - 0.055f, 0.0f, 1.0f);\n\
+         }}\n\
+         __kernel void scrgb_to_sdr(__write_only image2d_t dst, unsigned int index, __read_only image2d_t src) {{\n\
+             const sampler_t smp = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP_TO_EDGE | CLK_FILTER_NEAREST;\n\
+             int2 pos = (int2)(get_global_id(0), get_global_id(1));\n\
+             float4 c = read_imagef(src, smp, pos);\n\
+             float r = tm(h2f((uint)clamp(rint(c.x * 65535.0f), 0.0f, 65535.0f)));\n\
+             float g = tm(h2f((uint)clamp(rint(c.y * 65535.0f), 0.0f, 65535.0f)));\n\
+             float b = tm(h2f((uint)clamp(rint(c.z * 65535.0f), 0.0f, 65535.0f)));\n\
+             write_imagef(dst, pos, (float4)(f2h(r) * (1.0f/65535.0f), f2h(g) * (1.0f/65535.0f), f2h(b) * (1.0f/65535.0f), 15360.0f * (1.0f/65535.0f)));\n\
+         }}\n"
+    );
+    let path = shader_dir.join("ouclip_hdr.cl");
+    std::fs::write(&path, cl).map_err(|e| format!("Failed to write OpenCL HDR shader: {e}"))?;
+    Ok("ouclip_hdr.cl")
+}
+
 /// Writes an mpv-compatible GLSL hook shader for libplacebo that converts Windows linear scRGB
 /// (`1.0 = 80 nits`, SDR white = `sdr_white_scale`) to crisp SDR `[0..1]` with gentle highlight rolloff.
 /// Uses a bare filename so ffmpeg filter parsing is immune to Windows drive colons and Unicode paths.
@@ -308,6 +387,7 @@ pub struct CaptureEngine {
     ffmpeg_path: Mutex<Option<PathBuf>>,
     ffmpeg_version: Mutex<Option<String>>,
     has_libplacebo: Mutex<bool>,
+    has_opencl: Mutex<bool>,
     supported_encoders: Mutex<Vec<String>>,
     active_encoder: Mutex<String>,
     last_error: Mutex<Option<String>>,
@@ -341,6 +421,10 @@ impl CaptureEngine {
             .as_deref()
             .map(probe_has_libplacebo)
             .unwrap_or(false);
+        let has_ocl = ffmpeg_path
+            .as_deref()
+            .map(probe_has_opencl)
+            .unwrap_or(false);
         let max_ram = ((total_ram_mb as f64) * 0.25).clamp(256.0, 6144.0) as u64 * 1024 * 1024;
 
         let engine = Arc::new(Self {
@@ -350,6 +434,7 @@ impl CaptureEngine {
             ffmpeg_path: Mutex::new(ffmpeg_path),
             ffmpeg_version: Mutex::new(ffmpeg_version),
             has_libplacebo: Mutex::new(has_lp),
+            has_opencl: Mutex::new(has_ocl),
             supported_encoders: Mutex::new(supported_encoders),
             active_encoder: Mutex::new(active_encoder),
             last_error: Mutex::new(None),
@@ -388,9 +473,11 @@ impl CaptureEngine {
         let cfg = self.config.lock().clone();
         let active = pick_encoder(&cfg, &encoders);
         let has_lp = probe_has_libplacebo(&path);
+        let has_ocl = probe_has_opencl(&path);
         *self.ffmpeg_path.lock() = Some(path);
         *self.ffmpeg_version.lock() = version;
         *self.has_libplacebo.lock() = has_lp;
+        *self.has_opencl.lock() = has_ocl;
         *self.supported_encoders.lock() = encoders;
         *self.active_encoder.lock() = active;
         *self.last_error.lock() = None;
@@ -852,11 +939,28 @@ impl CaptureEngine {
             *self.current_hdr.lock() = (mon.hdr_enabled, mon.sdr_white_nits);
 
             let has_lp = *self.has_libplacebo.lock();
-            let hdr_shader_file = if mon.hdr_enabled && has_lp {
+            let has_ocl = *self.has_opencl.lock();
+            let hdr_backend = if mon.hdr_enabled {
                 let scale = (mon.sdr_white_nits as f32 / 80.0).clamp(1.0, 12.5);
-                write_hdr_shader(&self.shader_dir, scale).ok()
+                if has_ocl {
+                    if let Ok(f) = write_hdr_opencl_shader(&self.shader_dir, scale) {
+                        HdrBackend::OpenCl(f)
+                    } else if has_lp {
+                        write_hdr_shader(&self.shader_dir, scale)
+                            .map(HdrBackend::Libplacebo)
+                            .unwrap_or(HdrBackend::Zscale)
+                    } else {
+                        HdrBackend::Zscale
+                    }
+                } else if has_lp {
+                    write_hdr_shader(&self.shader_dir, scale)
+                        .map(HdrBackend::Libplacebo)
+                        .unwrap_or(HdrBackend::Zscale)
+                } else {
+                    HdrBackend::Zscale
+                }
             } else {
-                None
+                HdrBackend::Zscale
             };
 
             let encoder = pick_encoder(&cfg, &self.supported_encoders.lock());
@@ -891,14 +995,14 @@ impl CaptureEngine {
                 mon.height,
                 mon.hdr_enabled,
                 mon.sdr_white_nits,
-                hdr_shader_file,
+                hdr_backend,
                 &encoder,
                 &sys_pipe_name,
                 if with_mic { Some(&mic_pipe_name) } else { None },
             );
 
             let mut cmd = silent_cmd(&ffmpeg);
-            if hdr_shader_file.is_some() {
+            if matches!(hdr_backend, HdrBackend::OpenCl(_) | HdrBackend::Libplacebo(_)) {
                 cmd.current_dir(&self.shader_dir);
             }
             let spawned = cmd
@@ -1049,6 +1153,13 @@ impl CaptureEngine {
     }
 }
 
+#[derive(Clone, Copy)]
+enum HdrBackend<'a> {
+    OpenCl(&'a str),
+    Libplacebo(&'a str),
+    Zscale,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_capture_args(
     cfg: &AppConfig,
@@ -1057,7 +1168,7 @@ fn build_capture_args(
     mon_h: u32,
     hdr_enabled: bool,
     sdr_white_nits: u32,
-    hdr_shader_file: Option<&str>,
+    hdr_backend: HdrBackend<'_>,
     encoder: &str,
     sys_pipe: &str,
     mic_pipe: Option<&str>,
@@ -1088,26 +1199,40 @@ fn build_capture_args(
     };
 
     let vf = if hdr_enabled {
-        if let Some(shader) = hdr_shader_file {
-            // Pass rgbaf16le directly into libplacebo (NO hwupload!) so swscale never clamps HDR > 1.0.
-            let size_opt = if needs_scale {
-                format!(":w={out_w}:h={out_h}")
-            } else {
-                String::new()
-            };
-            format!(
-                "hwdownload,format=rgbaf16le,libplacebo=custom_shader_path={shader}:tonemapping=clip:peak_detect=0:dithering=none:upscaler=bilinear:downscaler=bilinear{size_opt}:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=nv12,setsar=1:1"
-            )
-        } else {
-            let npl = sdr_white_nits.clamp(80, 1000);
-            let scale_part = if needs_scale {
-                format!(",scale={out_w}:{out_h}:flags=fast_bilinear")
-            } else {
-                String::new()
-            };
-            format!(
-                "hwdownload,format=rgbaf16le,format=gbrpf32le,zscale=t=linear:npl={npl},tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv{scale_part},setsar=1:1,format=nv12"
-            )
+        match hdr_backend {
+            HdrBackend::OpenCl(cl_file) => {
+                // Fast OpenCL fp16 scRGB -> sRGB kernel with opaque alpha=1.0h (no libplacebo pl_queue stalls).
+                let scale_prefix = if needs_scale {
+                    format!("{out_w}:{out_h}:")
+                } else {
+                    String::new()
+                };
+                format!(
+                    "hwdownload,format=rgbaf16le,hwupload=derive_device=opencl,program_opencl=source={cl_file}:kernel=scrgb_to_sdr,hwdownload,format=rgbaf16le,scale={scale_prefix}flags=neighbor,format=nv12,setsar=1:1"
+                )
+            }
+            HdrBackend::Libplacebo(shader) => {
+                // Fallback when OpenCL is unavailable: pass rgbaf16le directly into libplacebo.
+                let size_opt = if needs_scale {
+                    format!(":w={out_w}:h={out_h}")
+                } else {
+                    String::new()
+                };
+                format!(
+                    "hwdownload,format=rgbaf16le,libplacebo=custom_shader_path={shader}:tonemapping=clip:peak_detect=0:dithering=none:upscaler=bilinear:downscaler=bilinear{size_opt}:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=nv12,setsar=1:1"
+                )
+            }
+            HdrBackend::Zscale => {
+                let npl = sdr_white_nits.clamp(80, 1000);
+                let scale_part = if needs_scale {
+                    format!(",scale={out_w}:{out_h}:flags=fast_bilinear")
+                } else {
+                    String::new()
+                };
+                format!(
+                    "hwdownload,format=rgbaf16le,format=gbrpf32le,zscale=t=linear:npl={npl},tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv{scale_part},setsar=1:1,format=nv12"
+                )
+            }
         }
     } else if needs_scale {
         format!("hwdownload,format=bgra,scale={out_w}:{out_h}:flags=fast_bilinear,setsar=1:1,format=nv12")
@@ -1119,6 +1244,11 @@ fn build_capture_args(
         "-hide_banner".to_string(),
         "-loglevel".to_string(),
         "warning".to_string(),
+    ];
+    if hdr_enabled && matches!(hdr_backend, HdrBackend::OpenCl(_)) {
+        args.extend(["-init_hw_device".to_string(), "opencl=ocl:0.0".to_string()]);
+    }
+    args.extend([
         "-f".to_string(),
         "lavfi".to_string(),
         "-i".to_string(),
@@ -1140,7 +1270,7 @@ fn build_capture_args(
         "2".to_string(),
         "-i".to_string(),
         sys_pipe.to_string(),
-    ];
+    ]);
 
     if let Some(mp) = mic_pipe {
         args.extend([
@@ -1163,9 +1293,13 @@ fn build_capture_args(
         ]);
     }
 
+    let filter_threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(4, 16))
+        .unwrap_or(8)
+        .to_string();
     args.extend([
         "-filter_threads".to_string(),
-        "4".to_string(),
+        filter_threads,
         "-vf".to_string(),
         vf,
         "-fps_mode".to_string(),

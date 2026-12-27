@@ -83,9 +83,7 @@ export function SettingsView({
     hardware.monitors.find((m) => m.index === config.monitor_index) ??
     hardware.monitors[config.monitor_index];
   const showHdrFpsWarning =
-    Boolean(selectedMonitor?.hdr_enabled) &&
-    config.resolution === "native" &&
-    config.fps > 120;
+    Boolean(selectedMonitor?.hdr_enabled) && config.fps > 60;
 
   useEffect(() => {
     return () => {
@@ -482,9 +480,9 @@ export function SettingsView({
               >
                 <AlertTriangle size={15} className="mt-0.5 shrink-0" />
                 <span>
-                  При HDR {selectedMonitor ? `${selectedMonitor.height}p` : "1440p"} предел
-                  захвата через PCIe ≈ 95–100 FPS. Для полной плавности выберите 60 FPS
-                  (1440p) или 120 FPS (1080p), либо отключите HDR (Win+Alt+B) для честных 240 FPS.
+                  При активном HDR Windows захват 16-битного кадра через ffmpeg упирается
+                  в ≈ 48–50 FPS (OpenCL, ровный темп без провалов и засветов). Для честных
+                  120–240 FPS без нагрузки на PCIe отключите HDR (Win+Alt+B).
                 </span>
               </div>
             )}
