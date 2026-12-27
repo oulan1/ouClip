@@ -18,6 +18,7 @@ import type {
 
 export function App() {
   const [loading, setLoading] = useState(true);
+  const [bootError, setBootError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<"gallery" | "settings">("gallery");
   const [appVersion, setAppVersion] = useState("1.0.0");
   const [config, setConfig] = useState<AppConfig | null>(null);
@@ -62,14 +63,14 @@ export function App() {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  useEffect(() => {
-    let active = true;
-    const unsubs: (() => void)[] = [];
-
-    ipc
-      .bootstrap()
-      .then((data) => {
-        if (!active) return;
+  const loadBootstrap = useCallback(async (isCancelled: () => boolean) => {
+    setLoading(true);
+    setBootError(null);
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      try {
+        const data = await ipc.bootstrap();
+        if (isCancelled()) return;
         setAppVersion(data.app_version);
         setConfig(data.config);
         setHardware(data.hardware);
@@ -80,13 +81,32 @@ export function App() {
         setShowWhatsNew(data.show_whats_new);
         setWhatsNewVersion(data.whats_new_version);
         setWhatsNewNotes(data.whats_new_notes);
+        setBootError(null);
         setLoading(false);
+        return;
+      } catch (err) {
+        lastErr = err;
+        await new Promise((r) => window.setTimeout(r, 300));
+        if (isCancelled()) return;
+      }
+    }
+    if (!isCancelled()) {
+      setBootError(String(lastErr ?? "Неизвестная ошибка запуска"));
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const unsubs: (() => void)[] = [];
+
+    void loadBootstrap(() => !active);
+
+    ipc
+      .on<HardwareInfo>("hardware-updated", (hw) => {
+        setHardware(hw);
       })
-      .catch((err) => {
-        if (!active) return;
-        pushToast(`Ошибка запуска: ${err}`, "error");
-        setLoading(false);
-      });
+      .then((u) => unsubs.push(u));
 
     ipc
       .on<CaptureStatus>("capture-status", (st) => {
@@ -142,7 +162,7 @@ export function App() {
       if (saveConfigTimer.current) window.clearTimeout(saveConfigTimer.current);
       for (const u of unsubs) u();
     };
-  }, [pushToast]);
+  }, [loadBootstrap, pushToast]);
 
   const handleUpdateConfig = useCallback(
     (next: AppConfig) => {
@@ -262,16 +282,53 @@ export function App() {
     void ipc.markWhatsNewSeen();
   }, []);
 
-  if (loading || !config || !hardware || !status) {
+  if (loading) {
     return (
       <div
-        className="flex h-full w-full items-center justify-center text-[14px]"
+        className="flex h-full w-full flex-col items-center justify-center gap-3 text-[14px]"
         style={{
           backgroundColor: "var(--md-sys-color-surface)",
           color: "var(--md-sys-color-on-surface-variant)",
         }}
       >
-        Загрузка ouClip…
+        <span>Загрузка ouClip…</span>
+        <ToastHost toasts={toasts} onDismiss={dismissToast} />
+      </div>
+    );
+  }
+
+  if (bootError || !config || !hardware || !status) {
+    return (
+      <div
+        className="flex h-full w-full flex-col items-center justify-center gap-4 p-6 text-center"
+        style={{
+          backgroundColor: "var(--md-sys-color-surface)",
+          color: "var(--md-sys-color-on-surface)",
+        }}
+      >
+        <div className="text-[16px] font-semibold">Не удалось инициализировать ouClip</div>
+        <div
+          className="max-w-lg rounded-[14px] border px-4 py-2.5 text-[12.5px]"
+          style={{
+            backgroundColor: "var(--md-sys-color-error-container)",
+            borderColor: "rgba(242, 184, 181, 0.3)",
+            color: "var(--md-sys-color-on-error-container)",
+          }}
+        >
+          {bootError ?? "Отсутствуют данные конфигурации"}
+        </div>
+        <button
+          type="button"
+          onClick={() => void loadBootstrap(() => false)}
+          className="m3-state inline-flex h-9 items-center rounded-full px-5 text-[13px] font-semibold"
+          style={{
+            backgroundColor: "var(--md-sys-color-primary)",
+            color: "var(--md-sys-color-on-primary)",
+          }}
+        >
+          Повторить
+        </button>
+        <ToastHost toasts={toasts} onDismiss={dismissToast} />
       </div>
     );
   }

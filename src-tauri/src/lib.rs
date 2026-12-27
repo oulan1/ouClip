@@ -81,10 +81,15 @@ pub fn run() {
 
             let media = Arc::new(MediaStore::new(clips_dir.clone(), cache_dir.clone()));
             let existing_ff = locate_ffmpeg(&bin_dir);
-            let (ff_ver, encs) = match &existing_ff {
-                Some(p) => (probe_ffmpeg_version(p), probe_supported_encoders(p)),
-                None => (None, vec!["libx264".to_string()]),
-            };
+            let ff_ver = existing_ff.as_deref().and_then(probe_ffmpeg_version);
+            // Start fast with fallback list so app.manage(state) executes immediately;
+            // probe hardware encoders asynchronously right after managing state.
+            let initial_encs = vec![
+                "av1_nvenc".to_string(),
+                "hevc_nvenc".to_string(),
+                "h264_nvenc".to_string(),
+                "libx264".to_string(),
+            ];
 
             let config_arc = Arc::new(Mutex::new(cfg.clone()));
             let clips_dir_mirror = Arc::new(Mutex::new(cfg.clips_dir.clone()));
@@ -94,8 +99,8 @@ pub fn run() {
                 media.clone(),
                 config_arc.clone(),
                 existing_ff.clone(),
-                ff_ver,
-                encs,
+                ff_ver.clone(),
+                initial_encs,
                 total_ram_mb,
                 shader_dir.clone(),
             );
@@ -111,6 +116,9 @@ pub fn run() {
                 total_ram_mb,
                 clips_dir_mirror: clips_dir_mirror.clone(),
             });
+
+            // CRITICAL: Register state FIRST so early frontend bootstrap() IPC calls never fail!
+            app.manage(state.clone());
 
             // Persist initial config if absent.
             if !config_path.exists() {
@@ -147,9 +155,23 @@ pub fn run() {
             // Register global hotkeys.
             let _ = state.rebind_hotkeys(&handle);
 
-            // Start Instant Replay buffer immediately when ffmpeg is available.
-            if existing_ff.is_some() && cfg.buffer_enabled_on_start {
-                capture.start_buffer();
+            // Probe hardware encoders on a background thread so UI launches instantaneously,
+            // then start Instant Replay buffer automatically once encoders are verified.
+            if let Some(ff_path) = existing_ff {
+                let cap_bg = capture.clone();
+                let st_bg = state.clone();
+                let h_bg = handle.clone();
+                let auto_buf = cfg.buffer_enabled_on_start;
+                std::thread::spawn(move || {
+                    let encs = probe_supported_encoders(&ff_path);
+                    cap_bg.set_ffmpeg(ff_path, ff_ver, encs);
+                    let _ = h_bg.emit("hardware-updated", st_bg.hardware_info());
+                    if auto_buf {
+                        cap_bg.start_buffer();
+                    } else {
+                        let _ = h_bg.emit("capture-status", cap_bg.status());
+                    }
+                });
             }
 
             // Periodic background update checks (startup + every 4 hours).
@@ -177,7 +199,6 @@ pub fn run() {
                 });
             }
 
-            app.manage(state);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
