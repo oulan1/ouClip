@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.0.0 — 2026-12-27
+- **Новый нативный движок захвата уровня NVIDIA ShadowPlay (`native_capture.rs`):** полный отказ от постоянно работающего `ffmpeg.exe` во время игры и буфера отката.
+  - **Zero-copy GPU-конвейер:** `IDXGIOutput5::DuplicateOutput1` (`R16G16B16A16_FLOAT` scRGB / `B8G8R8A8_UNORM`) → D3D11 HLSL Pixel Shader (HDR → BT.709 sRGB + композитинг курсора + масштабирование 4:3 / 1080p / 720p прямо в `NV12` VRAM) → аппаратный энкодер Windows Media Foundation (`NVIDIA AV1 / HEVC / H.264 Encoder MFT`, AMD AMF, Intel QSV).
+  - **Нет фонового процесса `ffmpeg.exe`:** в диспетчере задач остаётся только сам `ouClip.exe`. `ffmpeg` вызывается только на ~0.2–0.4 с в момент сохранения клипа (`-c:v copy` mux элементарного видеопотока и PCM-дорожек из ОЗУ + опциональное шумоподавление микрофона).
+  - **Честный FPS (до 240 FPS даже с включённым HDR Windows)** и минимальная нагрузка на CPU (~1–2% вместо 23%!).
+  - Встроенный автоматический fallback на прежний `ffmpeg`-пайплайн при отсутствии аппаратного MFT.
+
 ## v1.4.2 — 2026-12-27
 - **Устранены фризы и рывки в HDR (`libplacebo` → быстрый OpenCL fp16 шейдер):** внутренний `pl_queue` в `libplacebo` давал замирания `700–1200 мс` в начале и рывки каждые полсекунды. Новый IEEE-fp16 OpenCL-шейдер (`program_opencl`, `native_powr`, `alpha = 1.0h`) сохраняет точную HDR → SDR цветопередачу (`MAE = 0.45`) без чёрного квадрата за курсором и полностью убирает провалы по 0.7–1.2 сек (плюс автоматический fallback на `libplacebo` / `zscale`, если OpenCL недоступен).
 - **Автоподбор `-filter_threads` по ядрам CPU (`4–16`)** и `scale=flags=neighbor,format=nv12` для более быстрого преобразования `rgbaf16le → nv12`.

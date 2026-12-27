@@ -3,6 +3,7 @@ pub mod capture;
 pub mod commands;
 pub mod media;
 pub mod models;
+pub mod native_capture;
 pub mod ram_calc;
 pub mod ring_buffer;
 pub mod sysinfo;

@@ -82,8 +82,8 @@ export function SettingsView({
   const selectedMonitor =
     hardware.monitors.find((m) => m.index === config.monitor_index) ??
     hardware.monitors[config.monitor_index];
-  const showHdrFpsWarning =
-    Boolean(selectedMonitor?.hdr_enabled) && config.fps > 60;
+  void selectedMonitor;
+  const showHdrFpsWarning = false;
 
   useEffect(() => {
     return () => {
