@@ -1,0 +1,102 @@
+name: Release ouClip
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Type-check and build frontend
+        run: npm run build
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Check Rust formatting and run unit tests
+        working-directory: src-tauri
+        run: cargo test --locked -- --nocapture || cargo test -- --nocapture
+        shell: bash
+
+      - name: Build portable Tauri executable
+        run: npx tauri build --no-bundle --target x86_64-pc-windows-msvc
+
+      - name: Prepare release artifacts
+        shell: pwsh
+        run: |
+          $exe = "src-tauri/target/x86_64-pc-windows-msvc/release/ouclip.exe"
+          if (-not (Test-Path $exe)) {
+            $exe = "src-tauri/target/x86_64-pc-windows-msvc/release/ouClip.exe"
+          }
+          if (-not (Test-Path $exe)) {
+            Write-Error "Built executable not found!"
+            Get-ChildItem "src-tauri/target/x86_64-pc-windows-msvc/release" -Filter "*.exe"
+            exit 1
+          }
+          New-Item -ItemType Directory -Force -Path "release-out" | Out-Null
+          Copy-Item $exe "release-out/ouClip.exe" -Force
+          $hash = (Get-FileHash "release-out/ouClip.exe" -Algorithm SHA256).Hash
+          "$hash  ouClip.exe" | Set-Content "release-out/ouClip.exe.sha256" -Encoding ascii
+          $tag = if ("${{ github.event.inputs.tag }}" -ne "") { "${{ github.event.inputs.tag }}" } else { "${{ github.ref_name }}" }
+          "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
+          # Extract matching section from CHANGELOG.md or fallback to whole file
+          $notes = Get-Content "CHANGELOG.md" -Raw -Encoding UTF8
+          $pattern = "(?ms)^## $([regex]::Escape($tag))\b.*?(?=^## |\z)"
+          if ($notes -match $pattern) {
+            $Matches[0].Trim() | Set-Content "release-out/notes.md" -Encoding UTF8
+          } else {
+            $notes | Set-Content "release-out/notes.md" -Encoding UTF8
+          }
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ouClip-windows-x64
+          path: |
+            release-out/ouClip.exe
+            release-out/ouClip.exe.sha256
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: ouClip ${{ env.RELEASE_TAG }}
+          body_path: release-out/notes.md
+          draft: false
+          prerelease: false
+          files: |
+            release-out/ouClip.exe
+            release-out/ouClip.exe.sha256

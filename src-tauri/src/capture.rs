@@ -1,0 +1,1152 @@
+use crate::audio::{start_wasapi_pipe_writer, PipeAudioSession};
+use crate::media::MediaStore;
+use crate::models::{
+    AppConfig, AspectMode, AudioMode, CaptureStatus, ClipKind, ClipMeta, CodecPref,
+    OverlayPayload, QualityPreset,
+};
+use crate::ram_calc::{estimate_ram_usage, resolve_target_dimensions};
+use crate::ring_buffer::{Fmp4StreamParser, RamRingBuffer};
+use crate::sysinfo::{detect_active_game, detect_monitors};
+use chrono::Local;
+use futures_util::StreamExt;
+use parking_lot::Mutex;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter};
+use tokio::io::AsyncWriteExt;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn silent_cmd(program: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+/// Checks `%LOCALAPPDATA%\ouClip\bin\ffmpeg.exe`, system PATH, and common WinGet locations.
+pub fn locate_ffmpeg(bin_dir: &Path) -> Option<PathBuf> {
+    let local = bin_dir.join("ffmpeg.exe");
+    if local.exists() {
+        return Some(local);
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join("ffmpeg.exe");
+            if cand.exists() {
+                return Some(cand);
+            }
+        }
+    }
+
+    if let Some(local_app) = dirs::data_local_dir() {
+        let winget = local_app.join("Microsoft").join("WinGet").join("Links").join("ffmpeg.exe");
+        if winget.exists() {
+            return Some(winget);
+        }
+    }
+
+    None
+}
+
+pub fn probe_ffmpeg_version(ffmpeg: &Path) -> Option<String> {
+    let out = silent_cmd(ffmpeg).args(["-version"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let first = text.lines().next()?;
+    let ver = first
+        .split_whitespace()
+        .nth(2)
+        .unwrap_or("unknown")
+        .to_string();
+    Some(ver)
+}
+
+/// Probes encoders listed by ffmpeg and smoke-tests hardware encoders with a 1-frame null run.
+pub fn probe_supported_encoders(ffmpeg: &Path) -> Vec<String> {
+    let Ok(out) = silent_cmd(ffmpeg)
+        .args(["-hide_banner", "-encoders"])
+        .output()
+    else {
+        return vec!["libx264".to_string()];
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+
+    let candidates = [
+        "av1_nvenc",
+        "hevc_nvenc",
+        "h264_nvenc",
+        "av1_amf",
+        "hevc_amf",
+        "h264_amf",
+        "av1_qsv",
+        "hevc_qsv",
+        "h264_qsv",
+        "libx264",
+    ];
+
+    let mut working = Vec::new();
+    for enc in candidates {
+        if !text.contains(enc) {
+            continue;
+        }
+        if enc == "libx264" {
+            working.push(enc.to_string());
+            continue;
+        }
+        // Quick 1-frame synthetic smoke test so broken/unsupported GPU drivers never crash capture.
+        let ok = silent_cmd(ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=256x256:r=30:d=0.1",
+                "-frames:v",
+                "1",
+                "-pix_fmt",
+                "nv12",
+                "-c:v",
+                enc,
+                "-f",
+                "null",
+                "-",
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            working.push(enc.to_string());
+        }
+    }
+
+    if working.is_empty() {
+        working.push("libx264".to_string());
+    }
+    working
+}
+
+pub fn pick_encoder(cfg: &AppConfig, supported: &[String]) -> String {
+    let order: Vec<&str> = match (&cfg.codec, cfg.compress_lossless) {
+        (CodecPref::Av1, _) => vec!["av1_nvenc", "av1_amf", "av1_qsv", "hevc_nvenc", "h264_nvenc", "libx264"],
+        (CodecPref::Hevc, _) => vec!["hevc_nvenc", "hevc_amf", "hevc_qsv", "av1_nvenc", "h264_nvenc", "libx264"],
+        (CodecPref::H264, _) => vec!["h264_nvenc", "h264_amf", "h264_qsv", "libx264"],
+        (CodecPref::Auto, true) => vec![
+            "av1_nvenc",
+            "hevc_nvenc",
+            "h264_nvenc",
+            "av1_amf",
+            "hevc_amf",
+            "h264_amf",
+            "av1_qsv",
+            "hevc_qsv",
+            "h264_qsv",
+            "libx264",
+        ],
+        (CodecPref::Auto, false) => vec![
+            "h264_nvenc",
+            "hevc_nvenc",
+            "av1_nvenc",
+            "h264_amf",
+            "h264_qsv",
+            "libx264",
+        ],
+    };
+    for cand in order {
+        if supported.iter().any(|e| e == cand) {
+            return cand.to_string();
+        }
+    }
+    "libx264".to_string()
+}
+
+/// Downloads official Windows static essentials build of ffmpeg and extracts only `ffmpeg.exe`.
+pub async fn download_ffmpeg(app: &AppHandle, bin_dir: &Path) -> Result<PathBuf, String> {
+    const URL: &str = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
+    tokio::fs::create_dir_all(bin_dir)
+        .await
+        .map_err(|e| format!("Failed to create bin dir: {e}"))?;
+
+    let client = reqwest::Client::builder()
+        .user_agent("ouClip/1.0")
+        .timeout(std::time::Duration::from_secs(600))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+
+    let resp = client
+        .get(URL)
+        .send()
+        .await
+        .map_err(|e| format!("Не удалось скачать ffmpeg: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Сервер ffmpeg вернул {}", resp.status()));
+    }
+
+    let total = resp.content_length().unwrap_or(0);
+    let zip_path = std::env::temp_dir().join("ouclip_ffmpeg_dl.zip");
+    let mut file = tokio::fs::File::create(&zip_path)
+        .await
+        .map_err(|e| format!("Temp file error: {e}"))?;
+
+    let mut received: u64 = 0;
+    let mut last_pct: u32 = 0;
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| format!("Ошибка загрузки ffmpeg: {e}"))?;
+        file.write_all(&bytes)
+            .await
+            .map_err(|e| format!("Ошибка записи ffmpeg: {e}"))?;
+        received += bytes.len() as u64;
+        if total > 0 {
+            let pct = ((received as f64 / total as f64) * 95.0) as u32;
+            if pct != last_pct {
+                last_pct = pct;
+                let _ = app.emit("ffmpeg-progress", pct as f32);
+            }
+        }
+    }
+    file.flush().await.ok();
+    drop(file);
+
+    let dest = bin_dir.join("ffmpeg.exe");
+    let zip_clone = zip_path.clone();
+    let dest_clone = dest.clone();
+
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let zfile = std::fs::File::open(&zip_clone)
+            .map_err(|e| format!("Не удалось открыть архив ffmpeg: {e}"))?;
+        let mut archive = zip::ZipArchive::new(zfile)
+            .map_err(|e| format!("Повреждённый архив ffmpeg: {e}"))?;
+
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+            let name = entry.name().to_lowercase();
+            if name.ends_with("/bin/ffmpeg.exe") || name == "ffmpeg.exe" {
+                let mut out = std::fs::File::create(&dest_clone)
+                    .map_err(|e| format!("Ошибка извлечения ffmpeg.exe: {e}"))?;
+                std::io::copy(&mut entry, &mut out)
+                    .map_err(|e| format!("Ошибка копирования ffmpeg.exe: {e}"))?;
+                let _ = std::fs::remove_file(&zip_clone);
+                return Ok(());
+            }
+        }
+        let _ = std::fs::remove_file(&zip_clone);
+        Err("ffmpeg.exe не найден внутри архива".to_string())
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))??;
+
+    let _ = app.emit("ffmpeg-progress", 100.0_f32);
+    Ok(dest)
+}
+
+struct ManualSession {
+    init_bytes: Arc<[u8]>,
+    fragments: Vec<Arc<[u8]>>,
+    started_at_ms: i64,
+    game: String,
+    process_name: String,
+}
+
+struct RuntimeFlags {
+    stop_requested: AtomicBool,
+    restart_requested: AtomicBool,
+    buffer_active: AtomicBool,
+    recording_active: AtomicBool,
+    ffmpeg_downloading: AtomicBool,
+    recording_start_ms: AtomicU64,
+    pipe_seq: AtomicU64,
+}
+
+pub struct CaptureEngine {
+    app: AppHandle,
+    media: Arc<MediaStore>,
+    config: Arc<Mutex<AppConfig>>,
+    ffmpeg_path: Mutex<Option<PathBuf>>,
+    ffmpeg_version: Mutex<Option<String>>,
+    supported_encoders: Mutex<Vec<String>>,
+    active_encoder: Mutex<String>,
+    last_error: Mutex<Option<String>>,
+    ffmpeg_dl_progress: Mutex<f32>,
+    ring: Arc<Mutex<RamRingBuffer>>,
+    manual: Arc<Mutex<Option<ManualSession>>>,
+    current_mode: Mutex<(u32, u32, u32)>, // (w, h, hz)
+    flags: Arc<RuntimeFlags>,
+    child: Mutex<Option<Child>>,
+    on_state_change: Mutex<Option<Arc<dyn Fn(bool, bool) + Send + Sync>>>,
+    total_ram_mb: u64,
+}
+
+impl CaptureEngine {
+    pub fn new(
+        app: AppHandle,
+        media: Arc<MediaStore>,
+        config: Arc<Mutex<AppConfig>>,
+        ffmpeg_path: Option<PathBuf>,
+        ffmpeg_version: Option<String>,
+        supported_encoders: Vec<String>,
+        total_ram_mb: u64,
+    ) -> Arc<Self> {
+        let cfg = config.lock().clone();
+        let active_encoder = pick_encoder(&cfg, &supported_encoders);
+        let max_ram = ((total_ram_mb as f64) * 0.25).clamp(256.0, 6144.0) as u64 * 1024 * 1024;
+
+        let engine = Arc::new(Self {
+            app,
+            media,
+            config,
+            ffmpeg_path: Mutex::new(ffmpeg_path),
+            ffmpeg_version: Mutex::new(ffmpeg_version),
+            supported_encoders: Mutex::new(supported_encoders),
+            active_encoder: Mutex::new(active_encoder),
+            last_error: Mutex::new(None),
+            ffmpeg_dl_progress: Mutex::new(0.0),
+            ring: Arc::new(Mutex::new(RamRingBuffer::new(cfg.buffer_seconds, max_ram))),
+            manual: Arc::new(Mutex::new(None)),
+            current_mode: Mutex::new((2560, 1440, 60)),
+            flags: Arc::new(RuntimeFlags {
+                stop_requested: AtomicBool::new(false),
+                restart_requested: AtomicBool::new(false),
+                buffer_active: AtomicBool::new(false),
+                recording_active: AtomicBool::new(false),
+                ffmpeg_downloading: AtomicBool::new(false),
+                recording_start_ms: AtomicU64::new(0),
+                pipe_seq: AtomicU64::new(1),
+            }),
+            child: Mutex::new(None),
+            on_state_change: Mutex::new(None),
+            total_ram_mb,
+        });
+
+        // Start DXGI resolution/mode change watcher (e.g., CS2 16:9 <-> 4:3).
+        let watcher = engine.clone();
+        std::thread::spawn(move || watcher.mode_watch_loop());
+
+        engine
+    }
+
+    pub fn set_state_callback(&self, cb: Arc<dyn Fn(bool, bool) + Send + Sync>) {
+        *self.on_state_change.lock() = Some(cb);
+    }
+
+    pub fn set_ffmpeg(&self, path: PathBuf, version: Option<String>, encoders: Vec<String>) {
+        let cfg = self.config.lock().clone();
+        let active = pick_encoder(&cfg, &encoders);
+        *self.ffmpeg_path.lock() = Some(path);
+        *self.ffmpeg_version.lock() = version;
+        *self.supported_encoders.lock() = encoders;
+        *self.active_encoder.lock() = active;
+        *self.last_error.lock() = None;
+    }
+
+    pub fn ffmpeg_path(&self) -> Option<PathBuf> {
+        self.ffmpeg_path.lock().clone()
+    }
+
+    pub fn ffmpeg_version(&self) -> Option<String> {
+        self.ffmpeg_version.lock().clone()
+    }
+
+    pub fn supported_encoders(&self) -> Vec<String> {
+        self.supported_encoders.lock().clone()
+    }
+
+    pub fn active_encoder(&self) -> String {
+        self.active_encoder.lock().clone()
+    }
+
+    pub fn set_downloading(&self, active: bool, progress: f32) {
+        self.flags.ffmpeg_downloading.store(active, Ordering::SeqCst);
+        *self.ffmpeg_dl_progress.lock() = progress;
+    }
+
+    pub fn status(&self) -> CaptureStatus {
+        let (buf_dur, buf_ram) = self.ring.lock().stats();
+        let (w, h, _hz) = *self.current_mode.lock();
+        let cfg = self.config.lock().clone();
+        let rec_active = self.flags.recording_active.load(Ordering::SeqCst);
+        let rec_elapsed = if rec_active {
+            let start = self.flags.recording_start_ms.load(Ordering::SeqCst) as i64;
+            let now = Local::now().timestamp_millis();
+            ((now - start).max(0) as f64) / 1000.0
+        } else {
+            0.0
+        };
+        let (game, _) = detect_active_game();
+
+        CaptureStatus {
+            buffer_active: self.flags.buffer_active.load(Ordering::SeqCst),
+            recording_active: rec_active,
+            recording_elapsed_sec: rec_elapsed,
+            buffer_duration_sec: buf_dur,
+            buffer_ram_bytes: buf_ram,
+            active_encoder: self.active_encoder.lock().clone(),
+            resolution_w: w,
+            resolution_h: h,
+            fps: cfg.fps,
+            ffmpeg_ready: self.ffmpeg_path.lock().is_some(),
+            ffmpeg_downloading: self.flags.ffmpeg_downloading.load(Ordering::SeqCst),
+            ffmpeg_download_progress: *self.ffmpeg_dl_progress.lock(),
+            last_error: self.last_error.lock().clone(),
+            active_game: game,
+        }
+    }
+
+    fn emit_status(&self) {
+        let st = self.status();
+        let _ = self.app.emit("capture-status", &st);
+        if let Some(cb) = self.on_state_change.lock().clone() {
+            cb(st.recording_active, st.buffer_active);
+        }
+    }
+
+    fn emit_overlay(&self, kind: &str, title: &str, subtitle: &str) {
+        if !self.config.lock().show_overlay {
+            return;
+        }
+        let payload = OverlayPayload {
+            kind: kind.to_string(),
+            title: title.to_string(),
+            subtitle: subtitle.to_string(),
+        };
+        let _ = self.app.emit("overlay-notify", payload);
+    }
+
+    pub fn apply_config_update(self: &Arc<Self>, new_cfg: AppConfig) {
+        let old_cfg = self.config.lock().clone();
+        let needs_restart = old_cfg.fps != new_cfg.fps
+            || old_cfg.resolution != new_cfg.resolution
+            || old_cfg.monitor_index != new_cfg.monitor_index
+            || old_cfg.codec != new_cfg.codec
+            || old_cfg.compress_lossless != new_cfg.compress_lossless
+            || old_cfg.quality_preset != new_cfg.quality_preset
+            || old_cfg.manual_bitrate_mbps != new_cfg.manual_bitrate_mbps
+            || old_cfg.aspect_mode != new_cfg.aspect_mode
+            || old_cfg.audio_mode != new_cfg.audio_mode
+            || old_cfg.system_device_id != new_cfg.system_device_id
+            || old_cfg.mic_device_id != new_cfg.mic_device_id;
+
+        *self.config.lock() = new_cfg.clone();
+
+        let enc = pick_encoder(&new_cfg, &self.supported_encoders.lock());
+        *self.active_encoder.lock() = enc;
+
+        let max_ram = ((self.total_ram_mb as f64) * 0.25).clamp(256.0, 6144.0) as u64 * 1024 * 1024;
+        self.ring.lock().set_limits(new_cfg.buffer_seconds, max_ram);
+
+        if needs_restart
+            && (self.flags.buffer_active.load(Ordering::SeqCst)
+                || self.flags.recording_active.load(Ordering::SeqCst))
+        {
+            self.restart_pipeline();
+        } else {
+            self.emit_status();
+        }
+    }
+
+    pub fn start_buffer(self: &Arc<Self>) {
+        if self.flags.buffer_active.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.ffmpeg_path.lock().is_none() {
+            *self.last_error.lock() = Some("ffmpeg.exe не найден".to_string());
+            self.emit_status();
+            return;
+        }
+        self.flags.buffer_active.store(true, Ordering::SeqCst);
+        self.flags.stop_requested.store(false, Ordering::SeqCst);
+        *self.last_error.lock() = None;
+        self.spawn_worker_if_needed();
+        self.emit_status();
+    }
+
+    pub fn stop_buffer(&self) {
+        self.flags.buffer_active.store(false, Ordering::SeqCst);
+        if !self.flags.recording_active.load(Ordering::SeqCst) {
+            self.flags.stop_requested.store(true, Ordering::SeqCst);
+            self.kill_child();
+        }
+        self.emit_status();
+    }
+
+    pub fn toggle_buffer(self: &Arc<Self>) -> bool {
+        if self.flags.buffer_active.load(Ordering::SeqCst) {
+            self.stop_buffer();
+            self.emit_overlay("buffer", "Буфер приостановлен", "Нажми Alt+F8 чтобы включить");
+            false
+        } else {
+            self.start_buffer();
+            self.emit_overlay("buffer", "Откат активен", "Мгновенный повтор включён");
+            true
+        }
+    }
+
+    pub fn toggle_manual_recording(self: &Arc<Self>) -> bool {
+        if self.flags.recording_active.load(Ordering::SeqCst) {
+            self.stop_manual_recording();
+            false
+        } else {
+            self.start_manual_recording();
+            true
+        }
+    }
+
+    pub fn start_manual_recording(self: &Arc<Self>) {
+        if self.flags.recording_active.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.ffmpeg_path.lock().is_none() {
+            *self.last_error.lock() = Some("ffmpeg.exe не найден".to_string());
+            self.emit_status();
+            return;
+        }
+        let (game, proc_name) = detect_active_game();
+        let now_ms = Local::now().timestamp_millis();
+        self.flags.recording_start_ms.store(now_ms as u64, Ordering::SeqCst);
+        self.flags.recording_active.store(true, Ordering::SeqCst);
+        self.flags.stop_requested.store(false, Ordering::SeqCst);
+
+        *self.manual.lock() = Some(ManualSession {
+            init_bytes: Arc::from(Vec::new()),
+            fragments: Vec::new(),
+            started_at_ms: now_ms,
+            game: game.clone(),
+            process_name: proc_name,
+        });
+
+        self.spawn_worker_if_needed();
+        self.emit_overlay("rec_start", "Запись начата", &game);
+        self.emit_status();
+    }
+
+    pub fn stop_manual_recording(self: &Arc<Self>) {
+        if !self.flags.recording_active.load(Ordering::SeqCst) {
+            return;
+        }
+        self.flags.recording_active.store(false, Ordering::SeqCst);
+        let session = self.manual.lock().take();
+        let keep_running = self.flags.buffer_active.load(Ordering::SeqCst);
+        if !keep_running {
+            self.flags.stop_requested.store(true, Ordering::SeqCst);
+            self.kill_child();
+        }
+        self.emit_status();
+
+        if let Some(sess) = session {
+            if sess.init_bytes.is_empty() || sess.fragments.is_empty() {
+                self.emit_overlay("info", "Запись отменена", "Недостаточно кадров");
+                return;
+            }
+            let elapsed = ((Local::now().timestamp_millis() - sess.started_at_ms).max(1000) as f64) / 1000.0;
+            let engine = self.clone();
+            std::thread::spawn(move || {
+                match engine.finalize_mp4(
+                    sess.init_bytes,
+                    sess.fragments,
+                    ClipKind::Manual,
+                    sess.game,
+                    sess.process_name,
+                    elapsed,
+                ) {
+                    Ok(meta) => {
+                        engine.emit_overlay(
+                            "rec_saved",
+                            "Запись сохранена",
+                            &format_dur(meta.duration_sec),
+                        );
+                        let _ = engine.app.emit("clip-saved", &meta);
+                    }
+                    Err(e) => {
+                        let _ = engine.app.emit("app-toast", format!("Ошибка сохранения записи: {e}"));
+                    }
+                }
+            });
+        }
+    }
+
+    pub fn save_replay(self: &Arc<Self>) {
+        let cfg = self.config.lock().clone();
+        let now_ms = Local::now().timestamp_millis();
+        let snap = self
+            .ring
+            .lock()
+            .snapshot_replay(now_ms, cfg.buffer_seconds, cfg.no_duplicate_replay);
+
+        let Some(snapshot) = snap else {
+            self.emit_overlay("info", "Буфер пока пуст", "Подожди пару секунд");
+            return;
+        };
+
+        if snapshot.skipped_as_duplicate {
+            self.emit_overlay("info", "Дубль пропущен", "Прошло меньше 2 сек с прошлого отката");
+            return;
+        }
+
+        let (game, proc_name) = detect_active_game();
+        let engine = self.clone();
+        // Run remux in a detached background thread so capture loop never blocks.
+        std::thread::spawn(move || {
+            match engine.finalize_mp4(
+                snapshot.init_bytes,
+                snapshot.fragments,
+                ClipKind::Replay,
+                game,
+                proc_name,
+                snapshot.duration_sec,
+            ) {
+                Ok(meta) => {
+                    engine.emit_overlay(
+                        "replay_saved",
+                        "Откат сохранён",
+                        &format_dur(meta.duration_sec),
+                    );
+                    let _ = engine.app.emit("clip-saved", &meta);
+                }
+                Err(e) => {
+                    let _ = engine.app.emit("app-toast", format!("Ошибка сохранения отката: {e}"));
+                }
+            }
+        });
+    }
+
+    fn finalize_mp4(
+        &self,
+        init_bytes: Arc<[u8]>,
+        fragments: Vec<Arc<[u8]>>,
+        kind: ClipKind,
+        game: String,
+        process_name: String,
+        fallback_dur: f64,
+    ) -> Result<ClipMeta, String> {
+        let ffmpeg = self
+            .ffmpeg_path
+            .lock()
+            .clone()
+            .ok_or_else(|| "ffmpeg.exe не найден".to_string())?;
+        let clips_dir = self.media.clips_dir();
+        std::fs::create_dir_all(&clips_dir)
+            .map_err(|e| format!("Не удалось создать папку клипов: {e}"))?;
+
+        let prefix = match kind {
+            ClipKind::Replay => "replay",
+            ClipKind::Manual => "rec",
+        };
+        let filename = format!(
+            "ouClip_{}_{}_{}.mp4",
+            prefix,
+            crate::media::sanitize_filename(&game),
+            Local::now().format("%Y%m%d_%H%M%S")
+        );
+        let out_path = clips_dir.join(&filename);
+        let tmp_path = clips_dir.join(format!("{filename}.tmp.mp4"));
+
+        // Remux fMP4 fragments cleanly into a faststart seekable MP4 without re-encoding.
+        let mut child = silent_cmd(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "mp4",
+                "-i",
+                "pipe:0",
+                "-map",
+                "0",
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(&tmp_path)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("ffmpeg remux spawn error: {e}"))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(&init_bytes);
+            for frag in &fragments {
+                if stdin.write_all(frag).is_err() {
+                    break;
+                }
+            }
+            let _ = stdin.flush();
+            drop(stdin);
+        }
+
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("ffmpeg remux wait error: {e}"))?;
+        if !output.status.success() || !tmp_path.exists() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("ffmpeg remux error: {}", err.trim()));
+        }
+
+        std::fs::rename(&tmp_path, &out_path)
+            .map_err(|e| format!("Не удалось переименовать файл: {e}"))?;
+
+        let cfg = self.config.lock().clone();
+        let meta = self.media.register_saved_clip(
+            &ffmpeg,
+            filename,
+            kind,
+            game,
+            process_name,
+            fallback_dur,
+            cfg.default_system_volume,
+            cfg.default_mic_volume,
+        )?;
+
+        if cfg.auto_cleanup {
+            let _ = self.media.enforce_storage_limit(cfg.max_storage_gb);
+        }
+
+        Ok(meta)
+    }
+
+    pub fn restart_pipeline(self: &Arc<Self>) {
+        self.flags.restart_requested.store(true, Ordering::SeqCst);
+        self.kill_child();
+    }
+
+    fn kill_child(&self) {
+        if let Some(mut child) = self.child.lock().take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn spawn_worker_if_needed(self: &Arc<Self>) {
+        if self.child.lock().is_some() {
+            return;
+        }
+        let engine = self.clone();
+        std::thread::spawn(move || engine.capture_loop());
+    }
+
+    fn mode_watch_loop(self: Arc<Self>) {
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(350));
+            let active = self.flags.buffer_active.load(Ordering::SeqCst)
+                || self.flags.recording_active.load(Ordering::SeqCst);
+            if !active {
+                continue;
+            }
+            let monitors = detect_monitors();
+            let idx = self.config.lock().monitor_index as usize;
+            let mon = monitors.get(idx).or_else(|| monitors.first());
+            if let Some(m) = mon {
+                let next_mode = (m.width, m.height, m.refresh_hz);
+                let prev = *self.current_mode.lock();
+                if prev != next_mode {
+                    *self.current_mode.lock() = next_mode;
+                    // Mode switch detected (e.g., 16:9 <-> 4:3 in CS2): settle and restart cleanly.
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    self.restart_pipeline();
+                }
+            }
+        }
+    }
+
+    fn capture_loop(self: Arc<Self>) {
+        loop {
+            if self.flags.stop_requested.load(Ordering::SeqCst) {
+                break;
+            }
+            let want_active = self.flags.buffer_active.load(Ordering::SeqCst)
+                || self.flags.recording_active.load(Ordering::SeqCst);
+            if !want_active {
+                break;
+            }
+
+            self.flags.restart_requested.store(false, Ordering::SeqCst);
+            let Some(ffmpeg) = self.ffmpeg_path.lock().clone() else {
+                *self.last_error.lock() = Some("ffmpeg.exe не найден".to_string());
+                self.emit_status();
+                break;
+            };
+
+            let cfg = self.config.lock().clone();
+            let monitors = detect_monitors();
+            let mon = monitors
+                .get(cfg.monitor_index as usize)
+                .or_else(|| monitors.first())
+                .cloned();
+            let Some(mon) = mon else {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                continue;
+            };
+            *self.current_mode.lock() = (mon.width, mon.height, mon.refresh_hz);
+
+            let encoder = pick_encoder(&cfg, &self.supported_encoders.lock());
+            *self.active_encoder.lock() = encoder.clone();
+
+            let seq = self.flags.pipe_seq.fetch_add(1, Ordering::SeqCst);
+            let pid = std::process::id();
+            let sys_pipe_name = format!(r"\\.\pipe\ouclip_sys_{pid}_{seq}");
+            let mic_pipe_name = format!(r"\\.\pipe\ouclip_mic_{pid}_{seq}");
+            let with_mic = cfg.audio_mode == AudioMode::SystemAndMic;
+
+            let mut audio_sessions: Vec<PipeAudioSession> = Vec::new();
+            audio_sessions.push(start_wasapi_pipe_writer(
+                sys_pipe_name.clone(),
+                true,
+                cfg.system_device_id.clone(),
+            ));
+            if with_mic {
+                audio_sessions.push(start_wasapi_pipe_writer(
+                    mic_pipe_name.clone(),
+                    false,
+                    cfg.mic_device_id.clone(),
+                ));
+            }
+            // Brief wait so named pipes are created before ffmpeg opens them.
+            std::thread::sleep(std::time::Duration::from_millis(80));
+
+            let args = build_capture_args(
+                &cfg,
+                mon.index,
+                mon.width,
+                mon.height,
+                &encoder,
+                &sys_pipe_name,
+                if with_mic { Some(&mic_pipe_name) } else { None },
+            );
+
+            let spawned = silent_cmd(&ffmpeg)
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn();
+
+            let mut child = match spawned {
+                Ok(c) => c,
+                Err(e) => {
+                    *self.last_error.lock() = Some(format!("Ошибка запуска захвата: {e}"));
+                    for s in audio_sessions {
+                        s.stop();
+                    }
+                    self.emit_status();
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    continue;
+                }
+            };
+
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+            *self.child.lock() = Some(child);
+            *self.last_error.lock() = None;
+            self.emit_status();
+
+            // Drain stderr so pipe never fills and capture last message for diagnostics.
+            let stderr_buf = Arc::new(Mutex::new(String::new()));
+            let stderr_clone = stderr_buf.clone();
+            let stderr_thread = stderr.map(|mut err| {
+                std::thread::spawn(move || {
+                    let mut tmp = [0u8; 2048];
+                    loop {
+                        match err.read(&mut tmp) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let text = String::from_utf8_lossy(&tmp[..n]);
+                                let mut s = stderr_clone.lock();
+                                s.push_str(&text);
+                                if s.len() > 2048 {
+                                    let drain_to = s.len() - 1024;
+                                    s.drain(0..drain_to);
+                                }
+                            }
+                        }
+                    }
+                })
+            });
+
+            if let Some(mut out) = stdout {
+                let mut parser = Fmp4StreamParser::new();
+                let mut init_accum = Vec::<u8>::new();
+                let mut init_done = false;
+                let mut pending_moof: Option<Vec<u8>> = None;
+                let mut read_buf = vec![0u8; 64 * 1024];
+
+                loop {
+                    match out.read(&mut read_buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let boxes = parser.push(&read_buf[..n]);
+                            for bx in boxes {
+                                match &bx.kind {
+                                    b"ftyp" | b"moov" => {
+                                        if !init_done {
+                                            init_accum.extend_from_slice(&bx.bytes);
+                                            if &bx.kind == b"moov" {
+                                                init_done = true;
+                                                let init_arc = self
+                                                    .ring
+                                                    .lock()
+                                                    .start_epoch(std::mem::take(&mut init_accum));
+                                                if let Some(m) = self.manual.lock().as_mut() {
+                                                    if m.init_bytes.is_empty() {
+                                                        m.init_bytes = init_arc;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    b"moof" => {
+                                        pending_moof = Some(bx.bytes);
+                                    }
+                                    b"mdat" => {
+                                        if let Some(mut moof) = pending_moof.take() {
+                                            moof.extend_from_slice(&bx.bytes);
+                                            let now_ms = Local::now().timestamp_millis();
+                                            let pushed = self
+                                                .ring
+                                                .lock()
+                                                .push_fragment(moof, now_ms);
+                                            if let Some(frag) = pushed {
+                                                if let Some(m) = self.manual.lock().as_mut() {
+                                                    if !m.init_bytes.is_empty() {
+                                                        m.fragments.push(frag.bytes);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Stop audio writers and collect child process.
+            for s in audio_sessions {
+                s.stop();
+            }
+            self.kill_child();
+            if let Some(th) = stderr_thread {
+                let _ = th.join();
+            }
+
+            if self.flags.stop_requested.load(Ordering::SeqCst) {
+                break;
+            }
+
+            if self.flags.restart_requested.load(Ordering::SeqCst) {
+                // Clean restart requested by config or resolution change.
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                continue;
+            }
+
+            // Unexpected exit (e.g. DXGI_ERROR_ACCESS_LOST during fullscreen game Alt+Tab / 4:3 switch).
+            let err_txt = stderr_buf.lock().trim().to_string();
+            if !err_txt.is_empty() {
+                *self.last_error.lock() = Some(format!(
+                    "Перезапуск захвата: {}",
+                    err_txt.lines().last().unwrap_or("DXGI mode change")
+                ));
+            }
+            self.emit_status();
+            std::thread::sleep(std::time::Duration::from_millis(350));
+        }
+
+        self.emit_status();
+    }
+}
+
+fn build_capture_args(
+    cfg: &AppConfig,
+    monitor_index: u32,
+    mon_w: u32,
+    mon_h: u32,
+    encoder: &str,
+    sys_pipe: &str,
+    mic_pipe: Option<&str>,
+) -> Vec<String> {
+    let fps = cfg.fps.clamp(15, 120);
+    let (target_w, target_h) = resolve_target_dimensions(mon_w, mon_h, &cfg.resolution);
+    let is_non_16x9 = (mon_w as f64 / mon_h.max(1) as f64) < 1.6;
+
+    // When 4:3 stretched is selected, target is normalized to clean 16:9 with setsar=1:1.
+    let (out_w, out_h, needs_scale) = if cfg.aspect_mode == AspectMode::Stretch16x9 && is_non_16x9 {
+        let base_h = match cfg.resolution {
+            crate::models::ResolutionPref::P720 => 720,
+            crate::models::ResolutionPref::P1080 => 1080,
+            crate::models::ResolutionPref::P1440 => 1440,
+            crate::models::ResolutionPref::Native => mon_h.max(720),
+        };
+        let stretch_w = (((base_h as f64) * 16.0 / 9.0).round() as u32) & !1;
+        let stretch_h = base_h & !1;
+        (stretch_w, stretch_h, true)
+    } else {
+        (target_w, target_h, target_w != mon_w || target_h != mon_h)
+    };
+
+    let vf = if needs_scale {
+        format!("hwdownload,format=bgra,scale={out_w}:{out_h}:flags=fast_bilinear,setsar=1:1,format=nv12")
+    } else {
+        "setsar=1:1".to_string()
+    };
+
+    let mut args = vec![
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "warning".to_string(),
+        "-f".to_string(),
+        "lavfi".to_string(),
+        "-i".to_string(),
+        format!("ddagrab=output_idx={monitor_index}:framerate={fps}:dup_frames=0"),
+        // Track 0: System loopback raw PCM
+        "-thread_queue_size".to_string(),
+        "512".to_string(),
+        "-f".to_string(),
+        "f32le".to_string(),
+        "-ar".to_string(),
+        "48000".to_string(),
+        "-ac".to_string(),
+        "2".to_string(),
+        "-i".to_string(),
+        sys_pipe.to_string(),
+    ];
+
+    if let Some(mp) = mic_pipe {
+        args.extend([
+            "-thread_queue_size".to_string(),
+            "512".to_string(),
+            "-f".to_string(),
+            "f32le".to_string(),
+            "-ar".to_string(),
+            "48000".to_string(),
+            "-ac".to_string(),
+            "2".to_string(),
+            "-i".to_string(),
+            mp.to_string(),
+        ]);
+    }
+
+    args.extend([
+        "-vf".to_string(),
+        vf,
+        "-fps_mode".to_string(),
+        "cfr".to_string(),
+        "-r".to_string(),
+        fps.to_string(),
+        "-map".to_string(),
+        "0:v:0".to_string(),
+        "-map".to_string(),
+        "1:a:0".to_string(),
+    ]);
+
+    if mic_pipe.is_some() {
+        args.extend(["-map".to_string(), "2:a:0".to_string()]);
+    }
+
+    // Video encoder parameters (1-second IDR GOP for crisp instant replay slicing).
+    let gop = fps.to_string();
+    args.extend(["-c:v".to_string(), encoder.to_string(), "-g".to_string(), gop]);
+
+    let cq = match cfg.quality_preset {
+        QualityPreset::High => 21,
+        QualityPreset::Balanced => 24,
+        QualityPreset::Compact => 28,
+        QualityPreset::Custom => 24,
+    };
+
+    match encoder {
+        "av1_nvenc" | "hevc_nvenc" | "h264_nvenc" => {
+            args.extend(["-bf".to_string(), "0".to_string(), "-forced-idr".to_string(), "1".to_string(), "-preset".to_string(), "p4".to_string()]);
+            if matches!(cfg.quality_preset, QualityPreset::Custom) {
+                let kbps = cfg.manual_bitrate_mbps.clamp(2, 120) * 1000;
+                args.extend([
+                    "-rc".to_string(),
+                    "vbr".to_string(),
+                    "-b:v".to_string(),
+                    format!("{kbps}k"),
+                    "-maxrate".to_string(),
+                    format!("{}k", (kbps as f64 * 1.2) as u32),
+                    "-bufsize".to_string(),
+                    format!("{}k", kbps * 2),
+                ]);
+            } else {
+                args.extend([
+                    "-rc".to_string(),
+                    "vbr".to_string(),
+                    "-cq".to_string(),
+                    cq.to_string(),
+                    "-b:v".to_string(),
+                    "0".to_string(),
+                ]);
+            }
+        }
+        "libx264" => {
+            args.extend([
+                "-preset".to_string(),
+                "ultrafast".to_string(),
+                "-tune".to_string(),
+                "zerolatency".to_string(),
+                "-crf".to_string(),
+                cq.to_string(),
+            ]);
+        }
+        _ => {
+            let est = estimate_ram_usage(cfg, mon_w, mon_h, 16384);
+            let kbps = ((est.effective_mbps * 1000.0) as u32).clamp(2500, 60000);
+            args.extend(["-b:v".to_string(), format!("{kbps}k")]);
+        }
+    }
+
+    // Audio tracks metadata + encoding
+    args.extend([
+        "-c:a".to_string(),
+        "aac".to_string(),
+        "-b:a:0".to_string(),
+        "192k".to_string(),
+        "-metadata:s:a:0".to_string(),
+        "title=System".to_string(),
+    ]);
+    if mic_pipe.is_some() {
+        args.extend([
+            "-b:a:1".to_string(),
+            "160k".to_string(),
+            "-metadata:s:a:1".to_string(),
+            "title=Microphone".to_string(),
+        ]);
+    }
+
+    // Output fragmented MP4 directly to stdout (RAM only, supports AV1/HEVC/H.264 + 2x AAC).
+    args.extend([
+        "-movflags".to_string(),
+        "frag_keyframe+empty_moov+default_base_moof".to_string(),
+        "-f".to_string(),
+        "mp4".to_string(),
+        "pipe:1".to_string(),
+    ]);
+
+    args
+}
+
+fn format_dur(sec: f64) -> String {
+    let s = sec.round() as u64;
+    let m = s / 60;
+    let r = s % 60;
+    if m > 0 {
+        format!("{m} мин {r:02} сек")
+    } else {
+        format!("{r} сек")
+    }
+}
