@@ -404,7 +404,8 @@ pub fn write_native_video_file(
     use std::io::Write;
     let mut f = std::fs::File::create(path).map_err(|e| format!("raw video create error: {e}"))?;
     if codec == NativeCodec::Av1 {
-        // 32-byte IVF header (DKIF / AV01) so ffmpeg muxes AV1 OBUs with exact CFR timing.
+        // 32-byte IVF header (DKIF / AV01) using 1 ms timebase for exact real-time A/V sync.
+        let first_ts = packets.first().map(|p| p.ts_ms).unwrap_or(0);
         let mut hdr = [0u8; 32];
         hdr[0..4].copy_from_slice(b"DKIF");
         hdr[4..6].copy_from_slice(&0u16.to_le_bytes()); // version
@@ -412,15 +413,19 @@ pub fn write_native_video_file(
         hdr[8..12].copy_from_slice(b"AV01");
         hdr[12..14].copy_from_slice(&(width as u16).to_le_bytes());
         hdr[14..16].copy_from_slice(&(height as u16).to_le_bytes());
-        hdr[16..20].copy_from_slice(&fps.max(1).to_le_bytes()); // timebase den
+        hdr[16..20].copy_from_slice(&1000u32.to_le_bytes()); // timebase den (ms)
         hdr[20..24].copy_from_slice(&1u32.to_le_bytes()); // timebase num
         hdr[24..28].copy_from_slice(&(packets.len() as u32).to_le_bytes());
         hdr[28..32].copy_from_slice(&0u32.to_le_bytes());
         f.write_all(&hdr).map_err(|e| format!("IVF header write error: {e}"))?;
+        let mut prev_pts: u64 = 0;
         for (i, p) in packets.iter().enumerate() {
+            let raw_pts = (p.ts_ms - first_ts).max(0) as u64;
+            let pts = if i == 0 { 0 } else { raw_pts.max(prev_pts + 1) };
+            prev_pts = pts;
             let mut fh = [0u8; 12];
             fh[0..4].copy_from_slice(&(p.bytes.len() as u32).to_le_bytes());
-            fh[4..12].copy_from_slice(&(i as u64).to_le_bytes());
+            fh[4..12].copy_from_slice(&pts.to_le_bytes());
             f.write_all(&fh).map_err(|e| format!("IVF frame header error: {e}"))?;
             f.write_all(&p.bytes).map_err(|e| format!("IVF frame data error: {e}"))?;
         }
@@ -468,9 +473,34 @@ pub fn mux_native_to_mp4(
         cmd.creation_flags(0x0800_0000);
     }
 
+    let actual_dur = match (packets.first(), packets.last()) {
+        (Some(first), Some(last)) => ((last.ts_ms - first.ts_ms).max(100) as f64) / 1000.0,
+        _ => (packets.len() as f64) / (fps.max(1) as f64),
+    };
+    let target_fps = fps.max(1) as f64;
+    let raw_fps = if actual_dur > 0.0 {
+        (packets.len() as f64) / actual_dur
+    } else {
+        target_fps
+    };
+    let eff_fps = if packets.len() > 10
+        && actual_dur > 0.3
+        && ((raw_fps - target_fps).abs() / target_fps) > 0.05
+    {
+        raw_fps.round().clamp(15.0, 240.0) as u32
+    } else {
+        fps.max(1)
+    };
+    let vid_dur = if codec == NativeCodec::Av1 {
+        actual_dur
+    } else {
+        (packets.len() as f64) / (eff_fps.max(1) as f64)
+    }
+    .max(0.1);
+
     cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
     if codec != NativeCodec::Av1 {
-        cmd.args(["-fflags", "+genpts", "-r", &fps.max(1).to_string()]);
+        cmd.args(["-fflags", "+genpts", "-r", &eff_fps.to_string()]);
     }
     cmd.args(["-f", codec.ffmpeg_format(), "-i"]).arg(&v_path);
     cmd.args(["-f", "s16le", "-ar", "48000", "-ac", "2", "-i"]).arg(&s_path);
@@ -498,7 +528,8 @@ pub fn mux_native_to_mp4(
         }
         cmd.args(["-b:a:1", "160k", "-metadata:s:a:1", "title=Microphone"]);
     }
-    cmd.args(["-shortest", "-movflags", "+faststart"]).arg(out_tmp_mp4);
+    // Use explicit -t instead of -shortest: ffmpeg 8.x drops audio streams with -shortest on raw HEVC/H.264 +genpts.
+    cmd.args(["-t", &format!("{vid_dur:.3}"), "-movflags", "+faststart"]).arg(out_tmp_mp4);
 
     let output = cmd.output().map_err(|e| format!("ffmpeg mux spawn error: {e}"))?;
 
@@ -1003,14 +1034,14 @@ float3 sample_sdr(float2 uv) {
         device.CreateBuffer(&cb_desc, None, Some(&mut cbuf)).map_err(|e| format!("CreateCB: {e}"))?;
         let cbuf = cbuf.ok_or("CB None")?;
 
-        // Create 4-slot NV12 texture pool with dual R8_UNORM (Y) and R8G8_UNORM (UV) RTVs.
+        // Create 6-slot NV12 texture pool with dual R8_UNORM (Y) and R8G8_UNORM (UV) RTVs.
         struct Nv12Slot {
             tex: ID3D11Texture2D,
             rtv_y: ID3D11RenderTargetView,
             rtv_uv: ID3D11RenderTargetView,
         }
-        let mut nv12_pool = Vec::with_capacity(4);
-        for _ in 0..4 {
+        let mut nv12_pool = Vec::with_capacity(6);
+        for _ in 0..6 {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: out_w,
                 Height: out_h,
@@ -1161,10 +1192,10 @@ float3 sample_sdr(float2 uv) {
                     let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(avg_bps));
                 } else {
                     let q: u32 = match cfg.quality_preset {
-                        QualityPreset::High => 82,
-                        QualityPreset::Balanced => 72,
-                        QualityPreset::Compact => 60,
-                        QualityPreset::Custom => 72,
+                        QualityPreset::High => 72,
+                        QualityPreset::Balanced => 64,
+                        QualityPreset::Compact => 54,
+                        QualityPreset::Custom => 64,
                     };
                     let _ = codec_api.SetValue(
                         &CODECAPI_AVEncCommonRateControlMode,
@@ -1316,16 +1347,14 @@ float3 sample_sdr(float2 uv) {
         let session_start = Instant::now();
         let mut next_deadline = session_start;
 
-        // Main constant-FPS zero-copy GPU capture loop!
-        while !stop_flag.load(Ordering::Relaxed) && !restart_flag.load(Ordering::Relaxed) {
-            // Drain async MFT events first (never block).
+        let drain_events = |need_input: &mut usize| {
             if let Some(eg) = &event_gen {
                 loop {
                     match eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
                         Ok(ev) => {
                             let ty = ev.GetType().unwrap_or(0);
                             if ty == METransformNeedInput.0 as u32 {
-                                need_input += 1;
+                                *need_input += 1;
                             } else if ty == METransformHaveOutput.0 as u32 {
                                 drain_output(&mft, true);
                             }
@@ -1335,6 +1364,12 @@ float3 sample_sdr(float2 uv) {
                     }
                 }
             }
+        };
+
+        // Main constant-FPS zero-copy GPU capture loop!
+        while !stop_flag.load(Ordering::Relaxed) && !restart_flag.load(Ordering::Relaxed) {
+            // Drain async MFT events first (never block).
+            drain_events(&mut need_input);
 
             // Pace strictly to target FPS (sleep until ~1.5ms before deadline, tiny spin for <0.1ms precision).
             let now = Instant::now();
@@ -1522,7 +1557,19 @@ float3 sample_sdr(float2 uv) {
                 continue;
             };
             if is_async && need_input == 0 {
-                continue;
+                // Re-drain events that arrived during the frame-pacing sleep before skipping this slot.
+                drain_events(&mut need_input);
+                if need_input == 0 {
+                    let max_wait = Duration::from_nanos((frame_dur_ns / 3).min(2_000_000));
+                    let wait_deadline = Instant::now() + max_wait;
+                    while need_input == 0 && Instant::now() < wait_deadline {
+                        std::thread::sleep(Duration::from_micros(250));
+                        drain_events(&mut need_input);
+                    }
+                }
+                if need_input == 0 {
+                    continue;
+                }
             }
 
             // Render src_srv -> NV12 Y & UV planes directly in GPU VRAM (0.12 ms on RTX 5060!).
