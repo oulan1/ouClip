@@ -469,8 +469,7 @@ impl CaptureEngine {
         let _ = self.app.emit("overlay-notify", payload);
     }
 
-    pub fn apply_config_update(self: &Arc<Self>, new_cfg: AppConfig) {
-        let old_cfg = self.config.lock().clone();
+    pub fn apply_config_update(self: &Arc<Self>, old_cfg: &AppConfig, new_cfg: AppConfig) {
         let needs_restart = old_cfg.fps != new_cfg.fps
             || old_cfg.resolution != new_cfg.resolution
             || old_cfg.monitor_index != new_cfg.monitor_index
@@ -1124,7 +1123,13 @@ fn build_capture_args(
         "lavfi".to_string(),
         "-i".to_string(),
         ddagrab_input,
-        // Track 0: System loopback raw PCM
+        // Track 0: System loopback raw PCM (disable probing/buffering so ddagrab never stalls for 4.3s blocks!)
+        "-probesize".to_string(),
+        "32".to_string(),
+        "-analyzeduration".to_string(),
+        "0".to_string(),
+        "-fflags".to_string(),
+        "+nobuffer".to_string(),
         "-thread_queue_size".to_string(),
         "4096".to_string(),
         "-f".to_string(),
@@ -1139,6 +1144,12 @@ fn build_capture_args(
 
     if let Some(mp) = mic_pipe {
         args.extend([
+            "-probesize".to_string(),
+            "32".to_string(),
+            "-analyzeduration".to_string(),
+            "0".to_string(),
+            "-fflags".to_string(),
+            "+nobuffer".to_string(),
             "-thread_queue_size".to_string(),
             "4096".to_string(),
             "-f".to_string(),

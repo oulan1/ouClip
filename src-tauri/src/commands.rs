@@ -184,7 +184,7 @@ pub fn save_config(
         let _ = set_autostart(config.autostart, config.start_minimized);
     }
 
-    state.capture.apply_config_update(config.clone());
+    state.capture.apply_config_update(&old, config.clone());
 
     let warnings = if hotkey_changed {
         state.rebind_hotkeys(&app)
