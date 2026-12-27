@@ -262,6 +262,10 @@ impl RamRingBuffer {
         })
     }
 
+    pub fn current_init(&self) -> Option<Arc<[u8]>> {
+        self.init_bytes.clone()
+    }
+
     pub fn last_save_ts_ms(&self) -> Option<i64> {
         self.last_save_ts_ms
     }

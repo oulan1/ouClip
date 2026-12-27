@@ -6,9 +6,11 @@ import {
   Crop,
   Film,
   FolderOpen,
+  Maximize2,
   MessageSquareShare,
   Mic,
   MicOff,
+  Minimize2,
   Pause,
   Play,
   RotateCcw,
@@ -77,6 +79,7 @@ export function EditorModal({
   const [editingGame, setEditingGame] = useState(false);
   const [gameDraft, setGameDraft] = useState(clip.game);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState(false);
 
   const audioDirty =
     micMuted !== clip.mic_muted ||
@@ -158,12 +161,24 @@ export function EditorModal({
     }
   }, [sysVolume, micVolume, micMuted, tracks?.has_mic_track]);
 
-  // Keyboard shortcuts inside editor (Space = play/pause, Esc = close).
+  // Keyboard shortcuts inside editor (Space = play/pause, F = fullscreen, Esc = exit fullscreen / close).
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA") return;
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") {
+        if (isFullscreen) {
+          setIsFullscreen(false);
+        } else {
+          onClose();
+        }
+        return;
+      }
+      if (e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        setIsFullscreen((v) => !v);
+        return;
+      }
       if (e.key === " ") {
         e.preventDefault();
         togglePlay();
@@ -177,7 +192,13 @@ export function EditorModal({
     if (!tracks?.has_mic_track) return;
     for (const el of [sysAudioRef.current, micAudioRef.current]) {
       if (!el) continue;
-      if (forceSeek || Math.abs(el.currentTime - time) > 0.045) {
+      // Never try to seek past an audio track's own EOF (prevents pause/resume stalls on older clips).
+      const hasDur = Number.isFinite(el.duration) && el.duration > 0;
+      if (hasDur && time >= el.duration - 0.05) {
+        if (!el.paused) el.pause();
+        continue;
+      }
+      if (forceSeek || Math.abs(el.currentTime - time) > 0.06) {
         try {
           el.currentTime = time;
         } catch {
@@ -191,19 +212,26 @@ export function EditorModal({
     const v = videoRef.current;
     if (!v) return;
     if (audioCtxRef.current?.state === "suspended") {
-      void audioCtxRef.current.resume();
+      void audioCtxRef.current.resume().catch(() => {});
     }
     if (v.paused) {
-      if (v.currentTime < trimStart || v.currentTime >= trimEnd - 0.05) {
-        v.currentTime = trimStart;
-        syncAudioTo(trimStart, true);
-      } else {
-        syncAudioTo(v.currentTime, true);
+      const target =
+        v.currentTime < trimStart || v.currentTime >= trimEnd - 0.05
+          ? trimStart
+          : v.currentTime;
+      if (Math.abs(v.currentTime - target) > 0.02) {
+        v.currentTime = target;
       }
-      void v.play();
+      syncAudioTo(target, true);
+      void v.play().catch(() => {});
       if (tracks?.has_mic_track) {
-        void sysAudioRef.current?.play().catch(() => {});
-        void micAudioRef.current?.play().catch(() => {});
+        for (const el of [sysAudioRef.current, micAudioRef.current]) {
+          if (!el) continue;
+          const hasDur = Number.isFinite(el.duration) && el.duration > 0;
+          if (!hasDur || target < el.duration - 0.05) {
+            void el.play().catch(() => {});
+          }
+        }
       }
       setPlaying(true);
     } else {
@@ -360,7 +388,7 @@ export function EditorModal({
       onClick={onClose}
     >
       <div
-        className="anim-scale-in flex max-h-[94vh] w-full max-w-[1080px] flex-col overflow-hidden rounded-[24px] border"
+        className="anim-scale-in flex max-h-[95vh] w-full max-w-[1220px] flex-col overflow-hidden rounded-[24px] border"
         style={{
           backgroundColor: "var(--md-sys-color-surface-container-low)",
           borderColor: "rgba(208, 188, 255, 0.16)",
@@ -446,10 +474,24 @@ export function EditorModal({
 
         {/* Scrollable body */}
         <div className="m3-scroll flex-1 space-y-3 p-4">
-          {/* Video stage — constrained height so full editor fits comfortably at 1280×760 */}
+          {/* Video stage — enlarged preview + true window-fullscreen mode (F or double-click) */}
           <div className="flex flex-col items-center gap-2">
-            <div className="relative flex h-[min(42vh,440px)] min-h-[220px] w-full items-center justify-center overflow-hidden rounded-[16px] bg-black">
-              <div className="relative h-full max-w-full" style={{ aspectRatio: `${videoAspect}` }}>
+            <div
+              className={
+                isFullscreen
+                  ? "fixed inset-0 z-[150] flex h-screen w-screen flex-col items-center justify-center bg-black"
+                  : "relative flex h-[min(52vh,540px)] min-h-[240px] w-full items-center justify-center overflow-hidden rounded-[16px] bg-black"
+              }
+            >
+              <div
+                className={
+                  isFullscreen
+                    ? "relative flex h-full w-full items-center justify-center"
+                    : "relative h-full max-w-full"
+                }
+                style={isFullscreen ? undefined : { aspectRatio: `${videoAspect}` }}
+                onDoubleClick={() => setIsFullscreen((v) => !v)}
+              >
                 {clip.video_url ? (
                   <video
                     ref={videoRef}
@@ -459,6 +501,8 @@ export function EditorModal({
                     playsInline
                     draggable={false}
                     onClick={togglePlay}
+                    onPlay={() => setPlaying(true)}
+                    onPause={() => setPlaying(false)}
                     onLoadedMetadata={(e) => {
                       const d = e.currentTarget.duration;
                       if (Number.isFinite(d) && d > 0.2) {
@@ -468,7 +512,11 @@ export function EditorModal({
                     }}
                     onTimeUpdate={handleTimeUpdate}
                     onEnded={() => setPlaying(false)}
-                    className="h-full w-full cursor-pointer object-contain"
+                    className={
+                      isFullscreen
+                        ? "max-h-full max-w-full cursor-pointer object-contain"
+                        : "h-full w-full cursor-pointer object-contain"
+                    }
                   />
                 ) : (
                   <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-[#1D1B20] text-[#CAC4D0]">
@@ -479,7 +527,7 @@ export function EditorModal({
                   </div>
                 )}
 
-                {cropActive && (
+                {cropActive && !isFullscreen && (
                   <CropOverlay
                     crop={crop}
                     onChange={setCrop}
@@ -488,6 +536,74 @@ export function EditorModal({
                   />
                 )}
               </div>
+
+              {/* Floating fullscreen controls */}
+              {isFullscreen && (
+                <div
+                  className="absolute bottom-4 left-1/2 flex w-[min(92vw,900px)] -translate-x-1/2 items-center gap-3 rounded-full border px-4 py-2 backdrop-blur-md"
+                  style={{
+                    backgroundColor: "rgba(20, 18, 24, 0.86)",
+                    borderColor: "rgba(208, 188, 255, 0.28)",
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={togglePlay}
+                    aria-label={playing ? "Пауза" : "Воспроизвести"}
+                    className="m3-state inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full"
+                    style={{
+                      backgroundColor: "var(--md-sys-color-primary)",
+                      color: "var(--md-sys-color-on-primary)",
+                    }}
+                  >
+                    {playing ? <Pause size={15} /> : <Play size={15} fill="currentColor" />}
+                  </button>
+                  <input
+                    type="range"
+                    min={0}
+                    max={duration}
+                    step={0.05}
+                    value={currentTime}
+                    onChange={(e) => handleSeek(parseFloat(e.target.value))}
+                    className="m3-slider flex-1"
+                    aria-label="Перемотка видео"
+                  />
+                  <span className="shrink-0 text-[12px] tabular-nums text-[#E6E0E9]">
+                    {formatDurationPrecise(currentTime)} / {formatDurationPrecise(duration)}
+                  </span>
+                  {clip.has_mic_track && (
+                    <button
+                      type="button"
+                      onClick={() => setMicMuted((m) => !m)}
+                      title={micMuted ? "Включить микрофон" : "Выключить микрофон"}
+                      className="m3-state inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full"
+                      style={{
+                        backgroundColor: micMuted
+                          ? "var(--md-sys-color-error-container)"
+                          : "var(--md-sys-color-primary-container)",
+                        color: micMuted
+                          ? "var(--md-sys-color-on-error-container)"
+                          : "var(--md-sys-color-on-primary-container)",
+                      }}
+                    >
+                      {micMuted ? <MicOff size={14} /> : <Mic size={14} />}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setIsFullscreen(false)}
+                    aria-label="Выйти из полноэкранного режима"
+                    title="Выйти (Esc / F)"
+                    className="m3-state inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full"
+                    style={{
+                      backgroundColor: "var(--md-sys-color-surface-container-highest)",
+                      color: "var(--md-sys-color-on-surface)",
+                    }}
+                  >
+                    <Minimize2 size={15} />
+                  </button>
+                </div>
+              )}
 
               {/* Hidden synchronized dual-audio elements */}
               {tracks?.has_mic_track && tracks.system_url && (
@@ -520,6 +636,21 @@ export function EditorModal({
                 >
                   {formatDurationPrecise(currentTime)} / {formatDurationPrecise(duration)}
                 </span>
+                <button
+                  type="button"
+                  onClick={() => setIsFullscreen(true)}
+                  title="На весь экран (F или двойной клик)"
+                  aria-label="Открыть предпросмотр на весь экран"
+                  className="m3-state inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-[12.5px] font-medium"
+                  style={{
+                    backgroundColor: "var(--md-sys-color-surface-container-high)",
+                    color: "var(--md-sys-color-on-surface)",
+                    borderColor: "var(--md-sys-color-outline-variant)",
+                  }}
+                >
+                  <Maximize2 size={13} />
+                  На весь экран
+                </button>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">

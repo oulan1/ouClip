@@ -563,8 +563,16 @@ impl CaptureEngine {
         self.flags.recording_active.store(true, Ordering::SeqCst);
         self.flags.stop_requested.store(false, Ordering::SeqCst);
 
+        // Copy current init segment immediately if the replay buffer is already running;
+        // otherwise `capture_loop` populates it when the new ffmpeg session emits `moov`.
+        let existing_init = self
+            .ring
+            .lock()
+            .current_init()
+            .unwrap_or_else(|| Arc::from(Vec::new()));
+
         *self.manual.lock() = Some(ManualSession {
-            init_bytes: Arc::from(Vec::new()),
+            init_bytes: existing_init,
             fragments: Vec::new(),
             started_at_ms: now_ms,
             game: game.clone(),
@@ -706,6 +714,8 @@ impl CaptureEngine {
                 "-y",
                 "-f",
                 "mp4",
+                "-fflags",
+                "+genpts",
                 "-i",
                 "pipe:0",
                 "-map",
@@ -978,12 +988,17 @@ impl CaptureEngine {
                                         if let Some(mut moof) = pending_moof.take() {
                                             moof.extend_from_slice(&bx.bytes);
                                             let now_ms = Local::now().timestamp_millis();
-                                            let pushed = self
-                                                .ring
-                                                .lock()
-                                                .push_fragment(moof, now_ms);
+                                            let (pushed, cur_init) = {
+                                                let mut rb = self.ring.lock();
+                                                (rb.push_fragment(moof, now_ms), rb.current_init())
+                                            };
                                             if let Some(frag) = pushed {
                                                 if let Some(m) = self.manual.lock().as_mut() {
+                                                    if m.init_bytes.is_empty() {
+                                                        if let Some(init) = cur_init {
+                                                            m.init_bytes = init;
+                                                        }
+                                                    }
                                                     if !m.init_bytes.is_empty() {
                                                         m.fragments.push(frag.bytes);
                                                     }
@@ -1081,7 +1096,7 @@ fn build_capture_args(
                 String::new()
             };
             format!(
-                "hwdownload,format=rgbaf16le,libplacebo=custom_shader_path={shader}:tonemapping=clip:peak_detect=0{size_opt}:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=nv12,setsar=1:1"
+                "hwdownload,format=rgbaf16le,libplacebo=custom_shader_path={shader}:tonemapping=clip:peak_detect=0:dithering=none{size_opt}:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=nv12,setsar=1:1"
             )
         } else {
             let npl = sdr_white_nits.clamp(80, 1000);
@@ -1110,7 +1125,7 @@ fn build_capture_args(
         ddagrab_input,
         // Track 0: System loopback raw PCM
         "-thread_queue_size".to_string(),
-        "512".to_string(),
+        "4096".to_string(),
         "-f".to_string(),
         "f32le".to_string(),
         "-ar".to_string(),
@@ -1124,7 +1139,7 @@ fn build_capture_args(
     if let Some(mp) = mic_pipe {
         args.extend([
             "-thread_queue_size".to_string(),
-            "512".to_string(),
+            "4096".to_string(),
             "-f".to_string(),
             "f32le".to_string(),
             "-ar".to_string(),
@@ -1253,6 +1268,12 @@ fn build_capture_args(
 
     // Output fragmented MP4 directly to stdout (RAM only, supports AV1/HEVC/H.264 + 2x AAC).
     args.extend([
+        "-muxdelay".to_string(),
+        "0".to_string(),
+        "-muxpreload".to_string(),
+        "0".to_string(),
+        "-frag_duration".to_string(),
+        "1000000".to_string(),
         "-movflags".to_string(),
         "frag_keyframe+empty_moov+default_base_moof".to_string(),
         "-f".to_string(),

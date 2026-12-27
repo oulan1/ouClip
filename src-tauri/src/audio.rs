@@ -121,7 +121,7 @@ pub fn start_wasapi_pipe_writer(
                 PIPE_ACCESS_OUTBOUND,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT,
                 1,
-                256 * 1024,
+                2 * 1024 * 1024, // 2 MB buffer prevents audio starvation during encoder bursts
                 0,
                 1000,
                 None,
@@ -162,7 +162,6 @@ pub fn start_wasapi_pipe_writer(
 
         let write_all = |bytes: &[u8]| -> bool {
             let mut offset = 0usize;
-            let mut retries = 0u32;
             while offset < bytes.len() && !stop_clone.load(Ordering::SeqCst) {
                 let mut written = 0u32;
                 let res = unsafe {
@@ -171,21 +170,20 @@ pub fn start_wasapi_pipe_writer(
                 match res {
                     Ok(()) => {
                         if written == 0 {
-                            retries += 1;
-                            if retries > 100 {
-                                return false;
-                            }
+                            // Pipe buffer is momentarily full while ffmpeg is encoding a heavy burst — keep waiting.
                             std::thread::sleep(Duration::from_millis(2));
                         } else {
                             offset += written as usize;
-                            retries = 0;
                         }
                     }
                     Err(e) => {
-                        if e.code().0 as u32 == 0x8007_00E8 && retries < 200 {
-                            retries += 1;
+                        let code = e.code().0 as u32;
+                        // ERROR_NO_DATA (0x800700E8) / ERROR_PIPE_BUSY (0x800700E7) / ERROR_IO_PENDING (0x800703E5):
+                        // ffmpeg is alive, just temporarily backpressured — never kill the audio track early!
+                        if code == 0x8007_00E8 || code == 0x8007_00E7 || code == 0x8007_03E5 {
                             std::thread::sleep(Duration::from_millis(2));
                         } else {
+                            // ERROR_BROKEN_PIPE (0x8007006D) or fatal error: ffmpeg closed pipe.
                             return false;
                         }
                     }
