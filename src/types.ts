@@ -1,6 +1,7 @@
 export type AspectMode = "stretch16x9" | "original";
 export type AudioMode = "system_only" | "system_and_mic";
-export type MicDenoise = "off" | "light" | "medium" | "strong";
+export type BufferMode = "ram" | "low_ram";
+export type MicDenoise = "off" | "light" | "medium" | "strong" | "krisp";
 
 export interface MicPreviewResult {
   raw_url: string;
@@ -13,6 +14,7 @@ export type ClipKind = "replay" | "manual";
 
 export interface AppConfig {
   buffer_seconds: number;
+  buffer_mode: BufferMode;
   fps: number;
   resolution: ResolutionPref;
   monitor_index: number;

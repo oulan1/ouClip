@@ -429,6 +429,11 @@ impl CaptureEngine {
             .map(probe_has_opencl)
             .unwrap_or(false);
         let max_ram = ((total_ram_mb as f64) * 0.25).clamp(256.0, 6144.0) as u64 * 1024 * 1024;
+        let ring_spill = if cfg.buffer_mode == crate::models::BufferMode::LowRam {
+            Some(media.cache_dir().join("ring"))
+        } else {
+            None
+        };
 
         let engine = Arc::new(Self {
             app,
@@ -444,7 +449,11 @@ impl CaptureEngine {
             ffmpeg_dl_progress: Mutex::new(0.0),
             ring: Arc::new(Mutex::new(RamRingBuffer::new(cfg.buffer_seconds, max_ram))),
             manual: Arc::new(Mutex::new(None)),
-            native: Arc::new(crate::native_capture::NativeState::new(cfg.buffer_seconds, max_ram)),
+            native: Arc::new(crate::native_capture::NativeState::new(
+                cfg.buffer_seconds,
+                max_ram,
+                ring_spill,
+            )),
             current_mode: Mutex::new((2560, 1440, 60)),
             current_hdr: Mutex::new((false, 80)),
             flags: Arc::new(RuntimeFlags {
@@ -578,7 +587,8 @@ impl CaptureEngine {
             || old_cfg.audio_mode != new_cfg.audio_mode
             || old_cfg.system_device_id != new_cfg.system_device_id
             || old_cfg.mic_device_id != new_cfg.mic_device_id
-            || old_cfg.mic_denoise != new_cfg.mic_denoise;
+            || old_cfg.mic_denoise != new_cfg.mic_denoise
+            || old_cfg.buffer_mode != new_cfg.buffer_mode;
 
         *self.config.lock() = new_cfg.clone();
 
@@ -586,8 +596,14 @@ impl CaptureEngine {
         *self.active_encoder.lock() = enc;
 
         let max_ram = ((self.total_ram_mb as f64) * 0.25).clamp(256.0, 6144.0) as u64 * 1024 * 1024;
+        let ring_spill = if new_cfg.buffer_mode == crate::models::BufferMode::LowRam {
+            Some(self.media.cache_dir().join("ring"))
+        } else {
+            None
+        };
         self.ring.lock().set_limits(new_cfg.buffer_seconds, max_ram);
         self.native.video_ring.lock().set_limits(new_cfg.buffer_seconds, max_ram);
+        self.native.video_ring.lock().set_disk_spill(ring_spill);
         self.native.sys_pcm.lock().set_max_seconds(new_cfg.buffer_seconds);
         self.native.mic_pcm.lock().set_max_seconds(new_cfg.buffer_seconds);
         self.flags.native_fallback.store(false, Ordering::SeqCst);
@@ -686,7 +702,8 @@ impl CaptureEngine {
             height: nh,
             fps: nf,
             start_ts_ms: now_ms,
-            packets: Vec::new(),
+            bytes: Vec::new(),
+            metas: Vec::new(),
             game: game.clone(),
             process_name: proc_name,
         });
@@ -711,7 +728,7 @@ impl CaptureEngine {
         self.emit_status();
 
         if let Some(ns) = native_sess {
-            if !ns.packets.is_empty() {
+            if !ns.metas.is_empty() {
                 let end_ms = Local::now().timestamp_millis();
                 let elapsed = ((end_ms - ns.start_ts_ms).max(1000) as f64) / 1000.0;
                 let with_mic = self.config.lock().audio_mode == AudioMode::SystemAndMic;
@@ -728,7 +745,8 @@ impl CaptureEngine {
                         ns.width,
                         ns.height,
                         ns.fps,
-                        ns.packets,
+                        ns.bytes,
+                        ns.metas,
                         sys_pcm,
                         mic_pcm,
                         ClipKind::Manual,
@@ -827,7 +845,8 @@ impl CaptureEngine {
                     snapshot.width,
                     snapshot.height,
                     snapshot.fps,
-                    snapshot.packets,
+                    snapshot.bytes,
+                    snapshot.metas,
                     sys_pcm,
                     mic_pcm,
                     ClipKind::Replay,
@@ -999,7 +1018,8 @@ impl CaptureEngine {
         width: u32,
         height: u32,
         fps: u32,
-        packets: Vec<crate::native_capture::EncodedPacket>,
+        bytes: Vec<u8>,
+        metas: Vec<crate::native_capture::PacketMeta>,
         sys_pcm: Vec<u8>,
         mic_pcm: Option<Vec<u8>>,
         kind: ClipKind,
@@ -1038,7 +1058,8 @@ impl CaptureEngine {
             width,
             height,
             fps,
-            &packets,
+            &bytes,
+            &metas,
             &sys_pcm,
             mic_pcm.as_deref(),
             &tmp_path,
@@ -1170,7 +1191,7 @@ impl CaptureEngine {
                         *engine_ref.last_error.lock() = None;
                         let (nc, nw, nh, nf) = engine_ref.native.video_ring.lock().stream_info();
                         if let Some(m) = engine_ref.native.manual.lock().as_mut() {
-                            if m.packets.is_empty() {
+                            if m.metas.is_empty() {
                                 m.codec = nc;
                                 m.width = nw;
                                 m.height = nh;
@@ -1636,6 +1657,30 @@ fn build_capture_args(
                 cq.to_string(),
             ]);
         }
+        "av1_amf" | "hevc_amf" | "h264_amf" => {
+            let est = estimate_ram_usage(cfg, mon_w, mon_h, 16384);
+            let kbps = ((est.effective_mbps * 1000.0) as u32).clamp(2500, 60000);
+            args.extend([
+                "-usage".to_string(),
+                "ultralowlatency".to_string(),
+                "-quality".to_string(),
+                "speed".to_string(),
+                "-b:v".to_string(),
+                format!("{kbps}k"),
+            ]);
+        }
+        "av1_qsv" | "hevc_qsv" | "h264_qsv" => {
+            let est = estimate_ram_usage(cfg, mon_w, mon_h, 16384);
+            let kbps = ((est.effective_mbps * 1000.0) as u32).clamp(2500, 60000);
+            args.extend([
+                "-preset".to_string(),
+                "veryfast".to_string(),
+                "-async_depth".to_string(),
+                "1".to_string(),
+                "-b:v".to_string(),
+                format!("{kbps}k"),
+            ]);
+        }
         _ => {
             let est = estimate_ram_usage(cfg, mon_w, mon_h, 16384);
             let kbps = ((est.effective_mbps * 1000.0) as u32).clamp(2500, 60000);
@@ -1666,7 +1711,7 @@ fn build_capture_args(
     ]);
     if mic_pipe.is_some() {
         if let Some(af) = crate::audio::mic_denoise_filter(&cfg.mic_denoise) {
-            args.extend(["-filter:a:1".to_string(), af.to_string()]);
+            args.extend(["-filter:a:1".to_string(), af]);
         }
         args.extend([
             "-b:a:1".to_string(),

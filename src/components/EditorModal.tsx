@@ -782,7 +782,7 @@ export function EditorModal({
                     <input
                       type="range"
                       min={0}
-                      max={2}
+                      max={3}
                       step={0.05}
                       disabled={micMuted}
                       value={micVolume}

@@ -1,5 +1,5 @@
 use crate::models::{
-    AppConfig, AudioMode, CodecPref, QualityPreset, RamEstimate, RecommendedSettings,
+    AppConfig, AudioMode, BufferMode, CodecPref, QualityPreset, RamEstimate, RecommendedSettings,
     ResolutionPref,
 };
 
@@ -83,11 +83,30 @@ pub fn estimate_ram_usage(
         AudioMode::SystemAndMic => 0.352_f32,
     };
     let effective_mbps = video_mbps + audio_mbps;
-    // Include ~14% overhead for fMP4 box metadata + Rust allocator + 4s tail guard.
-    let bytes = ((effective_mbps as f64) * 1_000_000.0 / 8.0)
-        * ((cfg.buffer_seconds as f64) + 4.0)
-        * 1.14;
-    let estimated_mb = (bytes / (1024.0 * 1024.0)).ceil() as u64;
+    let estimated_mb = match cfg.buffer_mode {
+        BufferMode::LowRam => {
+            // Only the active ~1s GOP + 4:1 IMA-ADPCM audio ring (~48 KB/s/track) live in RAM.
+            let active_gop_bytes = (video_mbps as f64) * 1_000_000.0 / 8.0 * 1.25;
+            let tracks = match cfg.audio_mode {
+                AudioMode::SystemOnly => 1.0,
+                AudioMode::SystemAndMic => 2.0,
+            };
+            let adpcm_bytes = tracks * 48_800.0 * ((cfg.buffer_seconds as f64) + 2.0);
+            ((active_gop_bytes + adpcm_bytes) / (1024.0 * 1024.0)).ceil().max(4.0) as u64
+        }
+        BufferMode::Ram => {
+            // Flat GOP arena (~4% overhead) + 4:1 IMA-ADPCM audio ring (~48 KB/s/track).
+            let video_bytes = ((video_mbps as f64) * 1_000_000.0 / 8.0)
+                * ((cfg.buffer_seconds as f64) + 3.0)
+                * 1.04;
+            let tracks = match cfg.audio_mode {
+                AudioMode::SystemOnly => 1.0,
+                AudioMode::SystemAndMic => 2.0,
+            };
+            let adpcm_bytes = tracks * 48_800.0 * ((cfg.buffer_seconds as f64) + 2.0);
+            ((video_bytes + adpcm_bytes) / (1024.0 * 1024.0)).ceil() as u64
+        }
+    };
     let percent_of_ram = if total_ram_mb > 0 {
         ((estimated_mb as f32) / (total_ram_mb as f32) * 100.0 * 10.0).round() / 10.0
     } else {

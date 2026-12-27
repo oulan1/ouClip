@@ -1,36 +1,60 @@
 //! Zero-copy native Windows capture & hardware encoding engine (ShadowPlay-grade):
 //!   DXGI Desktop Duplication (`IDXGIOutput5::DuplicateOutput1`, scRGB fp16 HDR / BGRA8 SDR)
 //!     -> D3D11 HLSL Pixel Shader (HDR scRGB -> BT.709 sRGB + cursor + scaling -> NV12 RTVs, all in VRAM!)
-//!     -> Media Foundation Hardware Video Encoder MFT (NVIDIA AV1 / HEVC / H.264, AMD AMF, Intel QSV)
-//!     -> In-process GOP RAM Ring Buffer + in-process WASAPI `s16le` PCM Ring Buffers
+//!     -> Media Foundation Hardware Video Encoder MFT (NVIDIA AV1/HEVC/H.264, AMD AMF, Intel QSV)
+//!     -> Flat GOP Arena (RAM or LowRam 1s-GOP disk spill) + flat 4:1 IMA-ADPCM WASAPI audio ring
 //!
 //! No `ffmpeg.exe` process runs while idling, buffering, or recording — `ffmpeg` is invoked only
 //! for ~0.2-0.4s during `save_replay` / `stop_manual_recording` to mux raw bitstream + PCM into MP4.
 
-use crate::models::{AppConfig, AspectMode, AudioMode, CodecPref, QualityPreset};
+use crate::models::{AppConfig, AspectMode, AudioMode, BufferMode, CodecPref, QualityPreset};
 use crate::ram_calc::estimate_ram_usage;
 use chrono::Local;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Raw encoded video packet from the hardware encoder MFT.
-#[derive(Clone)]
-pub struct EncodedPacket {
-    pub bytes: Arc<[u8]>,
+/// Compact per-frame index inside a flat GOP byte arena (zero per-packet heap allocs).
+#[derive(Clone, Copy)]
+pub struct PacketMeta {
+    pub offset: u32,
+    pub len: u32,
     pub is_key: bool,
     pub ts_ms: i64,
 }
 
-#[derive(Clone)]
 struct VideoGop {
     start_ts_ms: i64,
     end_ts_ms: i64,
-    packets: Vec<EncodedPacket>,
+    metas: Vec<PacketMeta>,
+    bytes: Vec<u8>,
+    disk_path: Option<PathBuf>,
     byte_len: usize,
+}
+
+impl VideoGop {
+    fn read_bytes(&self) -> Vec<u8> {
+        if let Some(p) = &self.disk_path {
+            std::fs::read(p).unwrap_or_default()
+        } else {
+            self.bytes.clone()
+        }
+    }
+
+    fn delete_spill(&mut self) {
+        if let Some(p) = self.disk_path.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+impl Drop for VideoGop {
+    fn drop(&mut self) {
+        self.delete_spill();
+    }
 }
 
 /// Which elementary video codec the native MFT outputs.
@@ -73,18 +97,20 @@ pub struct NativeSnapshot {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
-    pub packets: Vec<EncodedPacket>,
+    pub bytes: Vec<u8>,
+    pub metas: Vec<PacketMeta>,
     pub start_ts_ms: i64,
     pub end_ts_ms: i64,
     pub duration_sec: f64,
     pub skipped_as_duplicate: bool,
 }
 
-/// Encoded elementary-stream GOP ring buffer with smart non-duplicate replay slicing.
+/// Flat GOP arena ring buffer with optional ShadowPlay-style `LowRam` 1s-GOP disk spill.
 pub struct NativeVideoRing {
     gops: VecDeque<VideoGop>,
     pending: Option<VideoGop>,
-    total_bytes: usize,
+    total_ram_bytes: usize,
+    total_disk_bytes: usize,
     max_duration_sec: u32,
     max_bytes: usize,
     last_save_ts_ms: Option<i64>,
@@ -92,14 +118,20 @@ pub struct NativeVideoRing {
     width: u32,
     height: u32,
     fps: u32,
+    disk_spill_dir: Option<PathBuf>,
+    gop_seq: u64,
 }
 
 impl NativeVideoRing {
-    pub fn new(max_duration_sec: u32, max_bytes: u64) -> Self {
+    pub fn new(max_duration_sec: u32, max_bytes: u64, disk_spill_dir: Option<PathBuf>) -> Self {
+        if let Some(dir) = &disk_spill_dir {
+            Self::purge_dir(dir);
+        }
         Self {
             gops: VecDeque::new(),
             pending: None,
-            total_bytes: 0,
+            total_ram_bytes: 0,
+            total_disk_bytes: 0,
             max_duration_sec: max_duration_sec.max(5),
             max_bytes: (max_bytes as usize).max(32 * 1024 * 1024),
             last_save_ts_ms: None,
@@ -107,6 +139,16 @@ impl NativeVideoRing {
             width: 1920,
             height: 1080,
             fps: 60,
+            disk_spill_dir,
+            gop_seq: 1,
+        }
+    }
+
+    fn purge_dir(dir: &Path) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let _ = std::fs::remove_file(e.path());
+            }
         }
     }
 
@@ -116,46 +158,90 @@ impl NativeVideoRing {
         self.evict();
     }
 
+    pub fn set_disk_spill(&mut self, dir: Option<PathBuf>) {
+        if self.disk_spill_dir != dir {
+            if let Some(old_dir) = self.disk_spill_dir.take() {
+                Self::purge_dir(&old_dir);
+            }
+            if let Some(new_dir) = &dir {
+                let _ = std::fs::create_dir_all(new_dir);
+                Self::purge_dir(new_dir);
+            }
+            self.gops.clear();
+            self.pending = None;
+            self.total_ram_bytes = 0;
+            self.total_disk_bytes = 0;
+            self.disk_spill_dir = dir;
+        }
+    }
+
     pub fn reset_stream(&mut self, codec: NativeCodec, width: u32, height: u32, fps: u32) {
         self.gops.clear();
         self.pending = None;
-        self.total_bytes = 0;
+        self.total_ram_bytes = 0;
+        self.total_disk_bytes = 0;
         self.codec = codec;
         self.width = width;
         self.height = height;
         self.fps = fps.max(1);
     }
 
-    pub fn push_packet(&mut self, bytes: Vec<u8>, is_key: bool, ts_ms: i64) -> Option<EncodedPacket> {
-        if bytes.is_empty() {
-            return None;
+    /// Appends one raw encoded frame directly from the MFT buffer into the active flat GOP arena.
+    pub fn push_packet_raw(&mut self, frame: &[u8], is_key: bool, ts_ms: i64) -> bool {
+        if frame.is_empty() {
+            return false;
         }
-        let len = bytes.len();
-        let pkt = EncodedPacket {
-            bytes: Arc::from(bytes),
-            is_key,
-            ts_ms,
-        };
         if is_key {
-            if let Some(prev) = self.pending.take() {
-                self.total_bytes = self.total_bytes.saturating_add(prev.byte_len);
+            if let Some(mut prev) = self.pending.take() {
+                if let Some(dir) = &self.disk_spill_dir {
+                    let _ = std::fs::create_dir_all(dir);
+                    self.gop_seq = self.gop_seq.wrapping_add(1);
+                    let path = dir.join(format!("gop_{}_{}.bin", std::process::id(), self.gop_seq));
+                    if std::fs::write(&path, &prev.bytes).is_ok() {
+                        prev.bytes = Vec::new();
+                        prev.disk_path = Some(path);
+                        self.total_disk_bytes = self.total_disk_bytes.saturating_add(prev.byte_len);
+                    } else {
+                        self.total_ram_bytes = self.total_ram_bytes.saturating_add(prev.byte_len);
+                    }
+                } else {
+                    prev.bytes.shrink_to_fit();
+                    self.total_ram_bytes = self.total_ram_bytes.saturating_add(prev.byte_len);
+                }
                 self.gops.push_back(prev);
                 self.evict();
             }
+            let mut bytes = Vec::with_capacity(frame.len().max(128 * 1024));
+            bytes.extend_from_slice(frame);
             self.pending = Some(VideoGop {
                 start_ts_ms: ts_ms,
                 end_ts_ms: ts_ms,
-                packets: vec![pkt.clone()],
-                byte_len: len,
+                metas: vec![PacketMeta {
+                    offset: 0,
+                    len: frame.len() as u32,
+                    is_key: true,
+                    ts_ms,
+                }],
+                bytes,
+                disk_path: None,
+                byte_len: frame.len(),
             });
+            true
         } else if let Some(cur) = self.pending.as_mut() {
+            let offset = cur.bytes.len() as u32;
+            cur.bytes.extend_from_slice(frame);
             cur.end_ts_ms = ts_ms;
-            cur.byte_len += len;
-            cur.packets.push(pkt.clone());
+            cur.byte_len += frame.len();
+            cur.metas.push(PacketMeta {
+                offset,
+                len: frame.len() as u32,
+                is_key: false,
+                ts_ms,
+            });
+            true
         } else {
-            return None;
+            false
         }
-        Some(pkt)
     }
 
     fn evict(&mut self) {
@@ -174,10 +260,14 @@ impl NativeVideoRing {
                 .front()
                 .map(|g| newest_ts - g.start_ts_ms > keep_ms)
                 .unwrap_or(false);
-            let over_mem = self.total_bytes > self.max_bytes;
+            let over_mem = self.disk_spill_dir.is_none() && self.total_ram_bytes > self.max_bytes;
             if over_time || over_mem {
                 if let Some(old) = self.gops.pop_front() {
-                    self.total_bytes = self.total_bytes.saturating_sub(old.byte_len);
+                    if old.disk_path.is_some() {
+                        self.total_disk_bytes = self.total_disk_bytes.saturating_sub(old.byte_len);
+                    } else {
+                        self.total_ram_bytes = self.total_ram_bytes.saturating_sub(old.byte_len);
+                    }
                 }
             } else {
                 break;
@@ -189,8 +279,9 @@ impl NativeVideoRing {
         (self.codec, self.width, self.height, self.fps)
     }
 
+    /// Returns `(buffered_duration_sec, ram_bytes_actually_held)`.
     pub fn stats(&self) -> (f64, u64) {
-        let bytes = self.total_bytes + self.pending.as_ref().map(|p| p.byte_len).unwrap_or(0);
+        let ram_bytes = self.total_ram_bytes + self.pending.as_ref().map(|p| p.byte_len).unwrap_or(0);
         let first = self
             .gops
             .front()
@@ -205,7 +296,7 @@ impl NativeVideoRing {
             (Some(a), Some(b)) if b > a => ((b - a) as f64) / 1000.0,
             _ => 0.0,
         };
-        (dur, bytes as u64)
+        (dur, ram_bytes as u64)
     }
 
     pub fn snapshot_replay(
@@ -232,7 +323,8 @@ impl NativeVideoRing {
                         width: self.width,
                         height: self.height,
                         fps: self.fps,
-                        packets: Vec::new(),
+                        bytes: Vec::new(),
+                        metas: Vec::new(),
                         start_ts_ms: now_ms,
                         end_ts_ms: now_ms,
                         duration_sec: 0.0,
@@ -256,11 +348,32 @@ impl NativeVideoRing {
 
         let start_ts_ms = slice.first().unwrap().start_ts_ms;
         let end_ts_ms = slice.last().unwrap().end_ts_ms;
-        let mut packets = Vec::with_capacity(slice.iter().map(|g| g.packets.len()).sum());
+        let total_bytes: usize = slice.iter().map(|g| g.byte_len).sum();
+        let total_frames: usize = slice.iter().map(|g| g.metas.len()).sum();
+        let mut bytes = Vec::with_capacity(total_bytes);
+        let mut metas = Vec::with_capacity(total_frames);
         for g in slice {
-            packets.extend(g.packets.iter().cloned());
+            let base = bytes.len() as u32;
+            let gbytes = g.read_bytes();
+            if gbytes.is_empty() {
+                continue;
+            }
+            bytes.extend_from_slice(&gbytes);
+            for m in &g.metas {
+                if (m.offset as usize) + (m.len as usize) <= gbytes.len() {
+                    metas.push(PacketMeta {
+                        offset: base + m.offset,
+                        len: m.len,
+                        is_key: m.is_key,
+                        ts_ms: m.ts_ms,
+                    });
+                }
+            }
         }
-        let duration_sec = (packets.len() as f64) / (self.fps.max(1) as f64);
+        if metas.is_empty() {
+            return None;
+        }
+        let duration_sec = (metas.len() as f64) / (self.fps.max(1) as f64);
         self.last_save_ts_ms = Some(now_ms);
 
         Some(NativeSnapshot {
@@ -268,7 +381,8 @@ impl NativeVideoRing {
             width: self.width,
             height: self.height,
             fps: self.fps,
-            packets,
+            bytes,
+            metas,
             start_ts_ms,
             end_ts_ms,
             duration_sec,
@@ -277,81 +391,230 @@ impl NativeVideoRing {
     }
 }
 
-/// Stereo 48 kHz `s16le` PCM chunk (~10 ms = 1920 bytes).
-struct PcmChunk {
-    ts_ms: i64,
-    bytes: Vec<u8>,
+// --- Pure-Rust stereo 4:1 IMA-ADPCM audio ring (4.65 MB per 100s per track, 1 allocation!) ---
+const ADPCM_BLOCK_FRAMES: usize = 480; // 10 ms @ 48 kHz
+const ADPCM_BLOCK_SAMPLES: usize = ADPCM_BLOCK_FRAMES * 2; // stereo i16
+const ADPCM_BLOCK_BYTES: usize = 8 + ADPCM_BLOCK_FRAMES; // 8-byte L/R state + 480 nibble bytes
+
+static IMA_STEP_TABLE: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+    73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
+    494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272,
+    2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
+    10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+];
+static IMA_INDEX_TABLE: [i32; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
+
+#[inline]
+fn ima_encode_sample(sample: i16, pred: &mut i32, index: &mut i32) -> u8 {
+    let step = IMA_STEP_TABLE[*index as usize];
+    let mut diff = sample as i32 - *pred;
+    let mut nibble = 0u8;
+    if diff < 0 {
+        nibble = 8;
+        diff = -diff;
+    }
+    let mut delta = step >> 3;
+    if diff >= step {
+        nibble |= 4;
+        diff -= step;
+        delta += step;
+    }
+    if diff >= (step >> 1) {
+        nibble |= 2;
+        diff -= step >> 1;
+        delta += step >> 1;
+    }
+    if diff >= (step >> 2) {
+        nibble |= 1;
+        delta += step >> 2;
+    }
+    if (nibble & 8) != 0 {
+        *pred -= delta;
+    } else {
+        *pred += delta;
+    }
+    *pred = (*pred).clamp(-32768, 32767);
+    *index = (*index + IMA_INDEX_TABLE[nibble as usize]).clamp(0, 88);
+    nibble
 }
 
-/// Lightweight in-process WASAPI audio ring buffer (~11.5 MB/min per track).
+#[inline]
+fn ima_decode_sample(nibble: u8, pred: &mut i32, index: &mut i32) -> i16 {
+    let step = IMA_STEP_TABLE[*index as usize];
+    let mut delta = step >> 3;
+    if (nibble & 4) != 0 {
+        delta += step;
+    }
+    if (nibble & 2) != 0 {
+        delta += step >> 1;
+    }
+    if (nibble & 1) != 0 {
+        delta += step >> 2;
+    }
+    if (nibble & 8) != 0 {
+        *pred -= delta;
+    } else {
+        *pred += delta;
+    }
+    *pred = (*pred).clamp(-32768, 32767);
+    *index = (*index + IMA_INDEX_TABLE[(nibble & 0x0F) as usize]).clamp(0, 88);
+    *pred as i16
+}
+
+fn encode_ima_block_stereo(
+    pcm: &[i16],
+    pred_l: &mut i32,
+    idx_l: &mut i32,
+    pred_r: &mut i32,
+    idx_r: &mut i32,
+    out: &mut [u8],
+) {
+    out[0..2].copy_from_slice(&(*pred_l as i16).to_le_bytes());
+    out[2] = *idx_l as u8;
+    out[3] = 0;
+    out[4..6].copy_from_slice(&(*pred_r as i16).to_le_bytes());
+    out[6] = *idx_r as u8;
+    out[7] = 0;
+    for i in 0..ADPCM_BLOCK_FRAMES {
+        let nl = ima_encode_sample(pcm[i * 2], pred_l, idx_l);
+        let nr = ima_encode_sample(pcm[i * 2 + 1], pred_r, idx_r);
+        out[8 + i] = (nl & 0x0F) | ((nr & 0x0F) << 4);
+    }
+}
+
+fn decode_ima_block_stereo(blk: &[u8], out_s16le: &mut Vec<u8>) {
+    let mut pred_l = i16::from_le_bytes([blk[0], blk[1]]) as i32;
+    let mut idx_l = (blk[2] as i32).clamp(0, 88);
+    let mut pred_r = i16::from_le_bytes([blk[4], blk[5]]) as i32;
+    let mut idx_r = (blk[6] as i32).clamp(0, 88);
+    for i in 0..ADPCM_BLOCK_FRAMES {
+        let b = blk[8 + i];
+        let l = ima_decode_sample(b & 0x0F, &mut pred_l, &mut idx_l);
+        let r = ima_decode_sample((b >> 4) & 0x0F, &mut pred_r, &mut idx_r);
+        out_s16le.extend_from_slice(&l.to_le_bytes());
+        out_s16le.extend_from_slice(&r.to_le_bytes());
+    }
+}
+
+/// Flat single-allocation 4:1 IMA-ADPCM circular ring buffer (~4.65 MB per 100s per track).
 pub struct PcmRingBuffer {
-    chunks: VecDeque<PcmChunk>,
-    total_bytes: usize,
-    max_bytes: usize,
+    buf: Vec<u8>,
+    slot_ts: Vec<i64>,
+    cap_slots: usize,
+    write_idx: usize,
+    count: usize,
+    pending: Vec<i16>,
+    pred_l: i32,
+    idx_l: i32,
+    pred_r: i32,
+    idx_r: i32,
 }
 
 impl PcmRingBuffer {
     pub fn new(max_seconds: u32) -> Self {
-        let max_bytes = ((max_seconds.max(10) as usize) + 10) * 48_000 * 4;
+        let cap_slots = ((max_seconds.max(10) as usize) + 6) * 100;
         Self {
-            chunks: VecDeque::new(),
-            total_bytes: 0,
-            max_bytes,
+            buf: vec![0u8; cap_slots * ADPCM_BLOCK_BYTES],
+            slot_ts: vec![0i64; cap_slots],
+            cap_slots,
+            write_idx: 0,
+            count: 0,
+            pending: Vec::with_capacity(ADPCM_BLOCK_SAMPLES * 2),
+            pred_l: 0,
+            idx_l: 0,
+            pred_r: 0,
+            idx_r: 0,
         }
     }
 
     pub fn set_max_seconds(&mut self, max_seconds: u32) {
-        self.max_bytes = ((max_seconds.max(10) as usize) + 10) * 48_000 * 4;
-        self.evict();
+        let new_cap = ((max_seconds.max(10) as usize) + 6) * 100;
+        if new_cap != self.cap_slots {
+            self.buf = vec![0u8; new_cap * ADPCM_BLOCK_BYTES];
+            self.slot_ts = vec![0i64; new_cap];
+            self.cap_slots = new_cap;
+            self.write_idx = 0;
+            self.count = 0;
+            self.pending.clear();
+            self.pred_l = 0;
+            self.idx_l = 0;
+            self.pred_r = 0;
+            self.idx_r = 0;
+        }
     }
 
     pub fn clear(&mut self) {
-        self.chunks.clear();
-        self.total_bytes = 0;
+        self.write_idx = 0;
+        self.count = 0;
+        self.pending.clear();
+        self.pred_l = 0;
+        self.idx_l = 0;
+        self.pred_r = 0;
+        self.idx_r = 0;
     }
 
-    pub fn push_s16(&mut self, ts_ms: i64, bytes: Vec<u8>) {
-        if bytes.is_empty() {
+    pub fn ram_bytes(&self) -> u64 {
+        (self.buf.len() + self.slot_ts.len() * 8) as u64
+    }
+
+    /// Pushes interleaved stereo 48 kHz `i16` samples into the flat ADPCM ring (zero allocs).
+    pub fn push_s16_samples(&mut self, ts_ms: i64, samples: &[i16]) {
+        if samples.is_empty() {
             return;
         }
-        self.total_bytes += bytes.len();
-        self.chunks.push_back(PcmChunk { ts_ms, bytes });
-        self.evict();
-    }
-
-    fn evict(&mut self) {
-        while self.total_bytes > self.max_bytes {
-            if let Some(old) = self.chunks.pop_front() {
-                self.total_bytes = self.total_bytes.saturating_sub(old.bytes.len());
-            } else {
-                break;
+        self.pending.extend_from_slice(samples);
+        let mut consumed = 0usize;
+        while self.pending.len() - consumed >= ADPCM_BLOCK_SAMPLES {
+            let slot = self.write_idx;
+            let start = slot * ADPCM_BLOCK_BYTES;
+            encode_ima_block_stereo(
+                &self.pending[consumed..consumed + ADPCM_BLOCK_SAMPLES],
+                &mut self.pred_l,
+                &mut self.idx_l,
+                &mut self.pred_r,
+                &mut self.idx_r,
+                &mut self.buf[start..start + ADPCM_BLOCK_BYTES],
+            );
+            self.slot_ts[slot] = ts_ms;
+            self.write_idx = (slot + 1) % self.cap_slots;
+            if self.count < self.cap_slots {
+                self.count += 1;
             }
+            consumed += ADPCM_BLOCK_SAMPLES;
+        }
+        if consumed > 0 {
+            self.pending.drain(0..consumed);
         }
     }
 
-    /// Extracts raw 48 kHz stereo `s16le` PCM spanning `[start_ms, end_ms]`,
-    /// padding silence only if the beginning wasn't captured yet.
+    /// Decodes matching 10ms IMA-ADPCM blocks back to raw 48 kHz stereo `s16le` PCM.
     pub fn snapshot_range(&self, start_ms: i64, end_ms: i64) -> Vec<u8> {
         let target_ms = (end_ms - start_ms).max(0) as usize;
         let expected_bytes = (target_ms * 48_000 * 4) / 1000;
         let mut out = Vec::with_capacity(expected_bytes + 19_200);
+        let oldest = (self.write_idx + self.cap_slots - self.count) % self.cap_slots;
         let mut first_seen: Option<i64> = None;
-        for c in &self.chunks {
-            if c.ts_ms < start_ms {
+
+        for k in 0..self.count {
+            let idx = (oldest + k) % self.cap_slots;
+            let ts = self.slot_ts[idx];
+            if ts < start_ms {
                 continue;
             }
-            if c.ts_ms > end_ms + 40 {
+            if ts > end_ms + 40 {
                 break;
             }
             if first_seen.is_none() {
-                first_seen = Some(c.ts_ms);
-                if c.ts_ms > start_ms + 25 {
-                    let lead_ms = ((c.ts_ms - start_ms) as usize).min(target_ms);
+                first_seen = Some(ts);
+                if ts > start_ms + 25 {
+                    let lead_ms = ((ts - start_ms) as usize).min(target_ms);
                     let pad = ((lead_ms * 48 * 4) / 4) * 4;
                     out.resize(pad, 0);
                 }
             }
-            out.extend_from_slice(&c.bytes);
+            let start = idx * ADPCM_BLOCK_BYTES;
+            decode_ima_block_stereo(&self.buf[start..start + ADPCM_BLOCK_BYTES], &mut out);
         }
         if out.is_empty() {
             out.resize((expected_bytes / 4) * 4, 0);
@@ -375,15 +638,20 @@ pub struct NativeManualSession {
     pub height: u32,
     pub fps: u32,
     pub start_ts_ms: i64,
-    pub packets: Vec<EncodedPacket>,
+    pub bytes: Vec<u8>,
+    pub metas: Vec<PacketMeta>,
     pub game: String,
     pub process_name: String,
 }
 
 impl NativeState {
-    pub fn new(buffer_seconds: u32, max_ram_bytes: u64) -> Self {
+    pub fn new(buffer_seconds: u32, max_ram_bytes: u64, disk_spill_dir: Option<PathBuf>) -> Self {
         Self {
-            video_ring: Arc::new(Mutex::new(NativeVideoRing::new(buffer_seconds, max_ram_bytes))),
+            video_ring: Arc::new(Mutex::new(NativeVideoRing::new(
+                buffer_seconds,
+                max_ram_bytes,
+                disk_spill_dir,
+            ))),
             sys_pcm: Arc::new(Mutex::new(PcmRingBuffer::new(buffer_seconds))),
             mic_pcm: Arc::new(Mutex::new(PcmRingBuffer::new(buffer_seconds))),
             manual: Arc::new(Mutex::new(None)),
@@ -398,14 +666,14 @@ pub fn write_native_video_file(
     codec: NativeCodec,
     width: u32,
     height: u32,
-    fps: u32,
-    packets: &[EncodedPacket],
+    _fps: u32,
+    bytes: &[u8],
+    metas: &[PacketMeta],
 ) -> Result<(), String> {
     use std::io::Write;
     let mut f = std::fs::File::create(path).map_err(|e| format!("raw video create error: {e}"))?;
     if codec == NativeCodec::Av1 {
-        // 32-byte IVF header (DKIF / AV01) using 1 ms timebase for exact real-time A/V sync.
-        let first_ts = packets.first().map(|p| p.ts_ms).unwrap_or(0);
+        let first_ts = metas.first().map(|m| m.ts_ms).unwrap_or(0);
         let mut hdr = [0u8; 32];
         hdr[0..4].copy_from_slice(b"DKIF");
         hdr[4..6].copy_from_slice(&0u16.to_le_bytes()); // version
@@ -415,24 +683,27 @@ pub fn write_native_video_file(
         hdr[14..16].copy_from_slice(&(height as u16).to_le_bytes());
         hdr[16..20].copy_from_slice(&1000u32.to_le_bytes()); // timebase den (ms)
         hdr[20..24].copy_from_slice(&1u32.to_le_bytes()); // timebase num
-        hdr[24..28].copy_from_slice(&(packets.len() as u32).to_le_bytes());
+        hdr[24..28].copy_from_slice(&(metas.len() as u32).to_le_bytes());
         hdr[28..32].copy_from_slice(&0u32.to_le_bytes());
         f.write_all(&hdr).map_err(|e| format!("IVF header write error: {e}"))?;
         let mut prev_pts: u64 = 0;
-        for (i, p) in packets.iter().enumerate() {
-            let raw_pts = (p.ts_ms - first_ts).max(0) as u64;
+        for (i, m) in metas.iter().enumerate() {
+            let start = m.offset as usize;
+            let end = start + m.len as usize;
+            if end > bytes.len() {
+                continue;
+            }
+            let raw_pts = (m.ts_ms - first_ts).max(0) as u64;
             let pts = if i == 0 { 0 } else { raw_pts.max(prev_pts + 1) };
             prev_pts = pts;
             let mut fh = [0u8; 12];
-            fh[0..4].copy_from_slice(&(p.bytes.len() as u32).to_le_bytes());
+            fh[0..4].copy_from_slice(&m.len.to_le_bytes());
             fh[4..12].copy_from_slice(&pts.to_le_bytes());
             f.write_all(&fh).map_err(|e| format!("IVF frame header error: {e}"))?;
-            f.write_all(&p.bytes).map_err(|e| format!("IVF frame data error: {e}"))?;
+            f.write_all(&bytes[start..end]).map_err(|e| format!("IVF frame data error: {e}"))?;
         }
     } else {
-        for p in packets {
-            f.write_all(&p.bytes).map_err(|e| format!("raw bitstream write error: {e}"))?;
-        }
+        f.write_all(bytes).map_err(|e| format!("raw bitstream write error: {e}"))?;
     }
     f.flush().map_err(|e| format!("raw video flush error: {e}"))?;
     Ok(())
@@ -440,6 +711,7 @@ pub fn write_native_video_file(
 
 /// Muxes native elementary video + 1-2 `s16le` PCM tracks into faststart MP4 via `ffmpeg -c:v copy`.
 /// Runs only during the ~0.2-0.4s clip save, never while capturing.
+#[allow(clippy::too_many_arguments)]
 pub fn mux_native_to_mp4(
     ffmpeg: &Path,
     cache_dir: &Path,
@@ -448,7 +720,8 @@ pub fn mux_native_to_mp4(
     width: u32,
     height: u32,
     fps: u32,
-    packets: &[EncodedPacket],
+    bytes: &[u8],
+    metas: &[PacketMeta],
     sys_pcm: &[u8],
     mic_pcm: Option<&[u8]>,
     out_tmp_mp4: &Path,
@@ -460,7 +733,7 @@ pub fn mux_native_to_mp4(
     let s_path = mux_dir.join(format!("s_{stamp}.pcm"));
     let m_path = mic_pcm.map(|_| mux_dir.join(format!("m_{stamp}.pcm")));
 
-    write_native_video_file(&v_path, codec, width, height, fps, packets)?;
+    write_native_video_file(&v_path, codec, width, height, fps, bytes, metas)?;
     std::fs::write(&s_path, sys_pcm).map_err(|e| format!("sys pcm write error: {e}"))?;
     if let (Some(mp), Some(mb)) = (&m_path, mic_pcm) {
         std::fs::write(mp, mb).map_err(|e| format!("mic pcm write error: {e}"))?;
@@ -473,17 +746,17 @@ pub fn mux_native_to_mp4(
         cmd.creation_flags(0x0800_0000);
     }
 
-    let actual_dur = match (packets.first(), packets.last()) {
+    let actual_dur = match (metas.first(), metas.last()) {
         (Some(first), Some(last)) => ((last.ts_ms - first.ts_ms).max(100) as f64) / 1000.0,
-        _ => (packets.len() as f64) / (fps.max(1) as f64),
+        _ => (metas.len() as f64) / (fps.max(1) as f64),
     };
     let target_fps = fps.max(1) as f64;
     let raw_fps = if actual_dur > 0.0 {
-        (packets.len() as f64) / actual_dur
+        (metas.len() as f64) / actual_dur
     } else {
         target_fps
     };
-    let eff_fps = if packets.len() > 10
+    let eff_fps = if metas.len() > 10
         && actual_dur > 0.3
         && ((raw_fps - target_fps).abs() / target_fps) > 0.05
     {
@@ -494,7 +767,7 @@ pub fn mux_native_to_mp4(
     let vid_dur = if codec == NativeCodec::Av1 {
         actual_dur
     } else {
-        (packets.len() as f64) / (eff_fps.max(1) as f64)
+        (metas.len() as f64) / (eff_fps.max(1) as f64)
     }
     .max(0.1);
 
@@ -524,7 +797,7 @@ pub fn mux_native_to_mp4(
     ]);
     if m_path.is_some() {
         if let Some(af) = crate::audio::mic_denoise_filter(&cfg.mic_denoise) {
-            cmd.args(["-filter:a:1", af]);
+            cmd.args(["-filter:a:1", &af]);
         }
         cmd.args(["-b:a:1", "160k", "-metadata:s:a:1", "title=Microphone"]);
     }
@@ -591,7 +864,7 @@ fn start_wasapi_pcm_ring(
         const SAMPLE_RATE: usize = 48_000;
         const CHANNELS: usize = 2;
         const F32_FRAME_BYTES: usize = CHANNELS * 4;
-        let silence_10ms_s16 = vec![0u8; (SAMPLE_RATE / 100) * CHANNELS * 2];
+        let silence_10ms_s16 = vec![0i16; (SAMPLE_RATE / 100) * CHANNELS];
 
         let init_client = || {
             let endpoint_dir = if is_loopback {
@@ -631,6 +904,8 @@ fn start_wasapi_pcm_ring(
 
         let mut state = init_client();
         let mut raw_f32: VD<u8> = VD::with_capacity(64 * 1024);
+        let mut f32_scratch: Vec<u8> = Vec::with_capacity(32 * 1024);
+        let mut s16_scratch: Vec<i16> = Vec::with_capacity(8 * 1024);
         let start = Instant::now();
         let mut frames_emitted: u64 = 0;
 
@@ -657,22 +932,22 @@ fn start_wasapi_pcm_ring(
 
             let take = (raw_f32.len() / F32_FRAME_BYTES) * F32_FRAME_BYTES;
             if take > 0 {
-                let mut f32_bytes = Vec::with_capacity(take);
-                f32_bytes.extend(raw_f32.drain(..take));
-                let mut s16 = Vec::with_capacity(take / 2);
-                for chunk in f32_bytes.chunks_exact(4) {
+                f32_scratch.clear();
+                f32_scratch.extend(raw_f32.drain(..take));
+                s16_scratch.clear();
+                for chunk in f32_scratch.chunks_exact(4) {
                     let s = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                     let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-                    s16.extend_from_slice(&v.to_le_bytes());
+                    s16_scratch.push(v);
                 }
                 let ts_ms = Local::now().timestamp_millis();
-                ring.lock().push_s16(ts_ms, s16);
+                ring.lock().push_s16_samples(ts_ms, &s16_scratch);
                 frames_emitted += (take / F32_FRAME_BYTES) as u64;
             } else {
                 let expected = (start.elapsed().as_secs_f64() * SAMPLE_RATE as f64) as u64;
                 if expected > frames_emitted + (SAMPLE_RATE as u64 / 50) {
                     let ts_ms = Local::now().timestamp_millis();
-                    ring.lock().push_s16(ts_ms, silence_10ms_s16.clone());
+                    ring.lock().push_s16_samples(ts_ms, &silence_10ms_s16);
                     frames_emitted += (SAMPLE_RATE / 100) as u64;
                     continue;
                 }
@@ -712,6 +987,7 @@ pub fn run_native_session(
         D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC,
         D3D11_COMPARISON_NEVER, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
         D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FILTER_MIN_MAG_MIP_POINT,
+        D3D11_FORMAT_SUPPORT_RENDER_TARGET,
         D3D11_RTV_DIMENSION_TEXTURE2D, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
         D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_RTV, D3D11_TEX2D_SRV,
         D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
@@ -749,7 +1025,8 @@ pub fn run_native_session(
         MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
         MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
         MFT_REGISTER_TYPE_INFO, MFSTARTUP_FULL, CODECAPI_AVEncCommonMeanBitRate,
-        CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonRateControlMode,
+        CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonQualityVsSpeed,
+        CODECAPI_AVEncCommonRateControlMode,
         CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
         CODECAPI_AVLowLatencyMode,
     };
@@ -957,24 +1234,47 @@ float3 sample_sdr(float2 uv) {
         let fps = cfg.fps.clamp(15, 240);
 
         // Create D3D11.1 device bound to the monitor's exact GPU adapter.
+        // Retry without VIDEO_SUPPORT flag for older AMD/Intel iGPU drivers.
         let mut device: Option<ID3D11Device> = None;
         let mut context: Option<ID3D11DeviceContext> = None;
         let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
-        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-        D3D11CreateDevice(
+        let mut created = D3D11CreateDevice(
             &adapter,
             D3D_DRIVER_TYPE_UNKNOWN,
             None,
-            flags,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
             Some(&levels),
             D3D11_SDK_VERSION,
             Some(&mut device),
             None,
             Some(&mut context),
-        )
-        .map_err(|e| format!("D3D11CreateDevice: {e}"))?;
+        );
+        if created.is_err() {
+            device = None;
+            context = None;
+            created = D3D11CreateDevice(
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            );
+        }
+        created.map_err(|e| format!("D3D11CreateDevice: {e}"))?;
         let device = device.ok_or_else(|| "D3D11 device is None".to_string())?;
         let context = context.ok_or_else(|| "D3D11 context is None".to_string())?;
+
+        // Ensure this GPU supports direct NV12 render-target views (required for AMD/Intel iGPUs).
+        let nv12_support = device
+            .CheckFormatSupport(DXGI_FORMAT_NV12)
+            .unwrap_or(0);
+        if (nv12_support & (D3D11_FORMAT_SUPPORT_RENDER_TARGET.0 as u32)) == 0 {
+            return Err("GPU does not support NV12 render target views".to_string());
+        }
 
         if let Ok(mt) = device.cast::<ID3D11Multithread>() {
             let _ = mt.SetMultithreadProtected(true);
@@ -1146,11 +1446,13 @@ float3 sample_sdr(float2 uv) {
                     .SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)
                     .map_err(|e| format!("Unlock async: {e}"))?;
             }
-            if attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) != 0 {
-                let mgr_unk: windows::core::IUnknown = mgr.cast().map_err(|e| format!("mgr cast: {e}"))?;
-                mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr_unk.as_raw() as usize)
-                    .map_err(|e| format!("SET_D3D_MANAGER: {e}"))?;
+            let d3d_aware = attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) != 0;
+            let mgr_unk: windows::core::IUnknown = mgr.cast().map_err(|e| format!("mgr cast: {e}"))?;
+            let mgr_hr = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr_unk.as_raw() as usize);
+            if mgr_hr.is_err() && !d3d_aware {
+                return Err(format!("MFT is not D3D11-aware for {codec:?}"));
             }
+            mgr_hr.map_err(|e| format!("SET_D3D_MANAGER: {e}"))?;
 
             // Output media type MUST be set before input media type on HW encoder MFTs.
             let out_mt: IMFMediaType = MFCreateMediaType().map_err(|e| format!("CreateOutMT: {e}"))?;
@@ -1184,12 +1486,17 @@ float3 sample_sdr(float2 uv) {
                 let _ = codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
                 let _ = codec_api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
                 let _ = codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(fps));
-                if matches!(cfg.quality_preset, QualityPreset::Custom) {
+                // Bias AMD AMF / Intel QSV / NVIDIA MFTs toward low-overhead real-time speed.
+                let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(33u32));
+                let set_vbr = || {
                     let _ = codec_api.SetValue(
                         &CODECAPI_AVEncCommonRateControlMode,
                         &VARIANT::from(eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32),
                     );
                     let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(avg_bps));
+                };
+                if matches!(cfg.quality_preset, QualityPreset::Custom) {
+                    set_vbr();
                 } else {
                     let q: u32 = match cfg.quality_preset {
                         QualityPreset::High => 72,
@@ -1197,11 +1504,19 @@ float3 sample_sdr(float2 uv) {
                         QualityPreset::Compact => 54,
                         QualityPreset::Custom => 64,
                     };
-                    let _ = codec_api.SetValue(
-                        &CODECAPI_AVEncCommonRateControlMode,
-                        &VARIANT::from(eAVEncCommonRateControlMode_Quality.0 as u32),
-                    );
-                    let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQuality, &VARIANT::from(q));
+                    if codec_api
+                        .SetValue(
+                            &CODECAPI_AVEncCommonRateControlMode,
+                            &VARIANT::from(eAVEncCommonRateControlMode_Quality.0 as u32),
+                        )
+                        .is_err()
+                        || codec_api
+                            .SetValue(&CODECAPI_AVEncCommonQuality, &VARIANT::from(q))
+                            .is_err()
+                    {
+                        // Older AMD AMF / Intel QSV MFTs may reject Quality mode — fall back cleanly to VBR.
+                        set_vbr();
+                    }
                 }
             }
 
@@ -1234,6 +1549,12 @@ float3 sample_sdr(float2 uv) {
         let mft_provides_samples = (out_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
 
         // Reset native rings for this clean session and notify CaptureEngine of active encoder.
+        let spill_dir = if cfg.buffer_mode == BufferMode::LowRam {
+            dirs::data_local_dir().map(|d| d.join("ouClip").join("cache").join("ring"))
+        } else {
+            None
+        };
+        native_state.video_ring.lock().set_disk_spill(spill_dir);
         native_state.video_ring.lock().reset_stream(codec, out_w, out_h, fps);
         native_state.sys_pcm.lock().clear();
         native_state.mic_pcm.lock().clear();
@@ -1285,16 +1606,36 @@ float3 sample_sdr(float2 uv) {
             MaxDepth: 1.0,
         }];
 
-        let drain_output = |mft: &IMFTransform, once: bool| {
+        let mut reusable_out: Option<(
+            windows::Win32::Media::MediaFoundation::IMFSample,
+            IMFMediaBuffer,
+            u32,
+        )> = None;
+
+        let drain_output = |mft: &IMFTransform,
+                            once: bool,
+                            reusable: &mut Option<(
+            windows::Win32::Media::MediaFoundation::IMFSample,
+            IMFMediaBuffer,
+            u32,
+        )>| {
             loop {
                 let sample_opt = if mft_provides_samples {
                     None
                 } else {
-                    let Ok(s) = MFCreateSample() else { return };
                     let alloc = out_info.cbSize.max(512 * 1024);
-                    let Ok(buf) = MFCreateMemoryBuffer(alloc) else { return };
-                    let _ = s.AddBuffer(&buf);
-                    Some(s)
+                    if reusable.as_ref().map(|(_, _, cap)| *cap < alloc).unwrap_or(true) {
+                        let Ok(s) = MFCreateSample() else { return };
+                        let Ok(buf) = MFCreateMemoryBuffer(alloc) else { return };
+                        let _ = s.AddBuffer(&buf);
+                        *reusable = Some((s, buf, alloc));
+                    }
+                    if let Some((ref s, ref buf, _)) = reusable {
+                        let _ = buf.SetCurrentLength(0);
+                        Some(s.clone())
+                    } else {
+                        return;
+                    }
                 };
                 let mut odb = [MFT_OUTPUT_DATA_BUFFER {
                     dwStreamID: 0,
@@ -1314,13 +1655,20 @@ float3 sample_sdr(float2 uv) {
                                 let mut cur_len = 0u32;
                                 if buf.Lock(&mut p_data, None, Some(&mut cur_len)).is_ok() {
                                     if cur_len > 0 && !p_data.is_null() {
-                                        let bytes = std::slice::from_raw_parts(p_data, cur_len as usize).to_vec();
+                                        let slice = std::slice::from_raw_parts(p_data, cur_len as usize);
                                         let is_key = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
                                         let ts_ms = Local::now().timestamp_millis();
-                                        if let Some(pkt) = native_state.video_ring.lock().push_packet(bytes, is_key, ts_ms) {
+                                        if native_state.video_ring.lock().push_packet_raw(slice, is_key, ts_ms) {
                                             if let Some(m) = native_state.manual.lock().as_mut() {
-                                                if !m.packets.is_empty() || pkt.is_key {
-                                                    m.packets.push(pkt);
+                                                if !m.metas.is_empty() || is_key {
+                                                    let offset = m.bytes.len() as u32;
+                                                    m.bytes.extend_from_slice(slice);
+                                                    m.metas.push(PacketMeta {
+                                                        offset,
+                                                        len: cur_len,
+                                                        is_key,
+                                                        ts_ms,
+                                                    });
                                                 }
                                             }
                                         }
@@ -1347,7 +1695,12 @@ float3 sample_sdr(float2 uv) {
         let session_start = Instant::now();
         let mut next_deadline = session_start;
 
-        let drain_events = |need_input: &mut usize| {
+        let drain_events = |need_input: &mut usize,
+                            reusable: &mut Option<(
+            windows::Win32::Media::MediaFoundation::IMFSample,
+            IMFMediaBuffer,
+            u32,
+        )>| {
             if let Some(eg) = &event_gen {
                 loop {
                     match eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
@@ -1356,7 +1709,7 @@ float3 sample_sdr(float2 uv) {
                             if ty == METransformNeedInput.0 as u32 {
                                 *need_input += 1;
                             } else if ty == METransformHaveOutput.0 as u32 {
-                                drain_output(&mft, true);
+                                drain_output(&mft, true, reusable);
                             }
                         }
                         Err(e) if e.code().0 as u32 == MF_E_NO_EVENTS_AVAILABLE.0 as u32 => break,
@@ -1369,7 +1722,7 @@ float3 sample_sdr(float2 uv) {
         // Main constant-FPS zero-copy GPU capture loop!
         while !stop_flag.load(Ordering::Relaxed) && !restart_flag.load(Ordering::Relaxed) {
             // Drain async MFT events first (never block).
-            drain_events(&mut need_input);
+            drain_events(&mut need_input, &mut reusable_out);
 
             // Pace strictly to target FPS (sleep until ~1.5ms before deadline, tiny spin for <0.1ms precision).
             let now = Instant::now();
@@ -1558,13 +1911,13 @@ float3 sample_sdr(float2 uv) {
             };
             if is_async && need_input == 0 {
                 // Re-drain events that arrived during the frame-pacing sleep before skipping this slot.
-                drain_events(&mut need_input);
+                drain_events(&mut need_input, &mut reusable_out);
                 if need_input == 0 {
                     let max_wait = Duration::from_nanos((frame_dur_ns / 3).min(2_000_000));
                     let wait_deadline = Instant::now() + max_wait;
                     while need_input == 0 && Instant::now() < wait_deadline {
                         std::thread::sleep(Duration::from_micros(250));
-                        drain_events(&mut need_input);
+                        drain_events(&mut need_input, &mut reusable_out);
                     }
                 }
                 if need_input == 0 {
@@ -1640,7 +1993,7 @@ float3 sample_sdr(float2 uv) {
                 if is_async {
                     need_input = need_input.saturating_sub(1);
                 } else {
-                    drain_output(&mft, false);
+                    drain_output(&mft, false, &mut reusable_out);
                 }
             }
         }
@@ -1669,4 +2022,69 @@ pub fn run_native_session(
     _on_encoder_ready: impl FnOnce(String),
 ) -> Result<(), String> {
     Err("Native DXGI capture is Windows-only".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ima_adpcm_ring_roundtrip_and_compression() {
+        let mut ring = PcmRingBuffer::new(10);
+        // Verify ~4x memory reduction vs raw s16le (16s * 48kHz * 4B = 3.07 MB raw).
+        assert!(ring.ram_bytes() < 1_000_000);
+
+        let mut samples = Vec::with_capacity(4800 * 2);
+        for i in 0..4800 {
+            let t = i as f32 / 48_000.0;
+            let s = ((t * 440.0 * std::f32::consts::TAU).sin() * 12_000.0) as i16;
+            samples.push(s);
+            samples.push(s);
+        }
+        for chunk in 0..10 {
+            let start = chunk * 480 * 2;
+            ring.push_s16_samples(1000 + (chunk as i64) * 10, &samples[start..start + 480 * 2]);
+        }
+        let decoded = ring.snapshot_range(1000, 1100);
+        assert_eq!(decoded.len(), 4800 * 4);
+
+        let mut err_sq = 0.0f64;
+        let mut sig_sq = 0.0f64;
+        for (i, &orig) in samples.iter().enumerate() {
+            let rec = i16::from_le_bytes([decoded[i * 2], decoded[i * 2 + 1]]) as f64;
+            let o = orig as f64;
+            err_sq += (o - rec) * (o - rec);
+            sig_sq += o * o;
+        }
+        let snr = 10.0 * (sig_sq / err_sq.max(1.0)).log10();
+        assert!(snr > 30.0, "IMA-ADPCM SNR too low: {snr:.1} dB");
+    }
+
+    #[test]
+    fn video_ring_low_ram_disk_spill_and_cleanup() {
+        let dir = std::env::temp_dir().join(format!("ouclip_test_ring_{}", std::process::id()));
+        let mut ring = NativeVideoRing::new(10, 64 * 1024 * 1024, Some(dir.clone()));
+        let key_frame = vec![0xAAu8; 4096];
+        let p_frame = vec![0xBBu8; 1024];
+
+        assert!(ring.push_packet_raw(&key_frame, true, 1000));
+        assert!(ring.push_packet_raw(&p_frame, false, 1050));
+        assert!(ring.push_packet_raw(&key_frame, true, 2000)); // spills GOP 1 to disk!
+        assert!(ring.push_packet_raw(&p_frame, false, 2050));
+
+        let (_dur, ram_bytes) = ring.stats();
+        // Only pending GOP 2 (~5120 bytes) stays in RAM; GOP 1 is on disk!
+        assert_eq!(ram_bytes, 5120);
+
+        let snap = ring.snapshot_replay(2050, 10, false).unwrap();
+        assert_eq!(snap.metas.len(), 4);
+        assert_eq!(snap.bytes.len(), 10240);
+
+        drop(ring);
+        let remaining = std::fs::read_dir(&dir)
+            .map(|it| it.count())
+            .unwrap_or(0);
+        assert_eq!(remaining, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -22,6 +22,7 @@ export const isTauriEnv = (): boolean =>
 // Clean preview mocks used solely when inspecting UI in a standalone browser.
 const MOCK_CONFIG: AppConfig = {
   buffer_seconds: 90,
+  buffer_mode: "ram",
   fps: 60,
   resolution: "native",
   monitor_index: 0,

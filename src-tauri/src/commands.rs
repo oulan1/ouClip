@@ -437,7 +437,7 @@ fn encode_mic_preview_file(
         .arg(raw_wav);
     if let Some(level) = denoise {
         if let Some(af) = mic_denoise_filter(level) {
-            cmd.args(["-af", af]);
+            cmd.args(["-af", &af]);
         }
     }
     cmd.args(["-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart"])

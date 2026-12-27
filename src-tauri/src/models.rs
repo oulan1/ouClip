@@ -41,6 +41,14 @@ pub enum ResolutionPref {
     P720,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BufferMode {
+    #[default]
+    Ram,
+    LowRam,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MicDenoise {
@@ -48,6 +56,7 @@ pub enum MicDenoise {
     Light,
     Medium,
     Strong,
+    Krisp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +76,7 @@ pub enum ClipKind {
 #[serde(default)]
 pub struct AppConfig {
     pub buffer_seconds: u32,
+    pub buffer_mode: BufferMode,
     pub fps: u32,
     pub resolution: ResolutionPref,
     pub monitor_index: u32,
@@ -107,6 +117,7 @@ impl Default for AppConfig {
 
         Self {
             buffer_seconds: 90,
+            buffer_mode: BufferMode::Ram,
             fps: 60,
             resolution: ResolutionPref::Native,
             monitor_index: 0,

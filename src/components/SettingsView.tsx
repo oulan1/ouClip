@@ -22,6 +22,7 @@ import type {
   AspectMode,
   AudioDeviceInfo,
   AudioMode,
+  BufferMode,
   CodecPref,
   HardwareInfo,
   MicDenoise,
@@ -182,6 +183,7 @@ export function SettingsView({
     };
   }, [
     config.buffer_seconds,
+    config.buffer_mode,
     config.fps,
     config.resolution,
     config.codec,
@@ -348,7 +350,11 @@ export function SettingsView({
           >
             <SettingRow
               title="Длительность отката"
-              description="Буфер хранится только в оперативной памяти (не изнашивает SSD)"
+              description={
+                config.buffer_mode === "low_ram"
+                  ? "В ОЗУ держится только активная 1 с — остальное во временном кэше (автоудаление)"
+                  : "Буфер хранится только в оперативной памяти (не изнашивает SSD)"
+              }
               control={
                 <div className="flex flex-wrap justify-end gap-1">
                   {BUFFER_OPTIONS.map((sec) => (
@@ -376,6 +382,23 @@ export function SettingsView({
                     </button>
                   ))}
                 </div>
+              }
+            />
+
+            <SettingRow
+              title="Режим буфера"
+              description="«Ультра-низкое ОЗУ» работает как ShadowPlay (~10–25 МБ ОЗУ даже на 5 мин 1440p120)"
+              control={
+                <M3Select<BufferMode>
+                  className="min-w-[260px]"
+                  value={config.buffer_mode}
+                  ariaLabel="Режим буфера"
+                  onChange={(v) => patch({ buffer_mode: v })}
+                  options={[
+                    { value: "ram", label: "Только ОЗУ (0 износа SSD)" },
+                    { value: "low_ram", label: "Ультра-низкое ОЗУ (как ShadowPlay)" },
+                  ]}
+                />
               }
             />
 
@@ -583,7 +606,7 @@ export function SettingsView({
           >
             <SettingRow
               title="Источники записи"
-              description="Система и микрофон сохраняются в 2 независимые дорожки внутри .mp4"
+              description="Микрофон пишется во 2-ю дорожку: слышно в плеере ouClip и при экспорте/отправке (обычный плеер Windows играет только 1-ю)"
               control={
                 <M3Select<AudioMode>
                   className="min-w-[250px]"
@@ -634,18 +657,19 @@ export function SettingsView({
 
                 <SettingRow
                   title="Шумоподавление микрофона"
-                  description="Встроенный фильтр ffmpeg без драйверов — можно сразу записать 5 с и сравнить A/B"
+                  description="Встроенная нейросеть RNNoise (офлайн, 0% CPU в играх) — можно записать 5 с и сравнить A/B"
                   control={
                     <M3Select<MicDenoise>
-                      className="min-w-[230px]"
+                      className="min-w-[260px]"
                       value={config.mic_denoise}
                       ariaLabel="Шумоподавление микрофона"
                       onChange={(v) => void handleDenoiseChange(v)}
                       options={[
                         { value: "off", label: "Выключено" },
                         { value: "light", label: "Лёгкое (гул ПК)" },
-                        { value: "medium", label: "Среднее (клавиатура)" },
-                        { value: "strong", label: "Сильное (студийное)" },
+                        { value: "medium", label: "Баланс (RNNoise)" },
+                        { value: "strong", label: "Сильное (студийное, RNNoise)" },
+                        { value: "krisp", label: "ИИ-подавление (как Krisp)" },
                       ]}
                     />
                   }
@@ -773,7 +797,7 @@ export function SettingsView({
                       <input
                         type="range"
                         min={0}
-                        max={2}
+                        max={3}
                         step={0.05}
                         value={config.default_mic_volume}
                         onChange={(e) => patch({ default_mic_volume: parseFloat(e.target.value) })}
