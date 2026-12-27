@@ -670,8 +670,8 @@ pub fn run_native_session(
     use std::mem::ManuallyDrop;
     use windows::core::{s, Interface};
     use windows::Win32::Graphics::Direct3D::{
-        ID3DBlob, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
-        D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+        ID3DBlob, D3D11_SRV_DIMENSION_TEXTURE2D, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_11_1, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
     };
     use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
     use windows::Win32::Graphics::Direct3D11::{
@@ -682,7 +682,7 @@ pub fn run_native_session(
         D3D11_COMPARISON_NEVER, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
         D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FILTER_MIN_MAG_MIP_POINT,
         D3D11_RTV_DIMENSION_TEXTURE2D, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
-        D3D11_SRV_DIMENSION_TEXTURE2D, D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_RTV, D3D11_TEX2D_SRV,
+        D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_RTV, D3D11_TEX2D_SRV,
         D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
         D3D11_RENDER_TARGET_VIEW_DESC, D3D11_RENDER_TARGET_VIEW_DESC_0,
         D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
@@ -723,7 +723,7 @@ pub fn run_native_session(
         CODECAPI_AVLowLatencyMode,
     };
     use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
-    use windows::Win32::System::Variant::VARIANT;
+    use windows::core::VARIANT;
 
     struct TimerGuard;
     impl Drop for TimerGuard {
@@ -1082,7 +1082,7 @@ float3 sample_sdr(float2 uv) {
             };
             let mut ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
             let mut count = 0u32;
-            let enum_flags = (MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0) as u32;
+            let enum_flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
             MFTEnumEx(
                 MFT_CATEGORY_VIDEO_ENCODER,
                 enum_flags,
