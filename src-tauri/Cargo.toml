@@ -1,6 +1,6 @@
 [package]
 name = "ouclip"
-version = "2.1.0"
+version = "2.2.0"
 description = "ouClip — lightweight Windows Instant Replay and screen recorder"
 authors = ["oulan1 <neketke24@gmail.com>"]
 edition = "2021"
@@ -50,6 +50,7 @@ windows = { version = "0.58", features = [
   "Win32_System_IO",
   "Win32_System_Memory",
   "Win32_System_Pipes",
+  "Win32_System_ProcessStatus",
   "Win32_System_Registry",
   "Win32_System_SystemInformation",
   "Win32_System_Threading",

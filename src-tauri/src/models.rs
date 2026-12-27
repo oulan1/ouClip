@@ -56,6 +56,7 @@ pub enum MicDenoise {
     Light,
     Medium,
     Strong,
+    #[serde(rename = "ou", alias = "krisp")]
     Krisp,
 }
 
@@ -131,7 +132,7 @@ impl Default for AppConfig {
             mic_device_id: None,
             default_system_volume: 1.0,
             default_mic_volume: 1.0,
-            mic_denoise: MicDenoise::Off,
+            mic_denoise: MicDenoise::Krisp,
             no_duplicate_replay: true,
             show_overlay: true,
             replay_hotkey: "Alt+F10".to_string(),
@@ -228,6 +229,8 @@ pub struct CaptureStatus {
     pub recording_elapsed_sec: f64,
     pub buffer_duration_sec: f64,
     pub buffer_ram_bytes: u64,
+    pub audio_ram_bytes: u64,
+    pub process_ram_bytes: u64,
     pub active_encoder: String,
     pub resolution_w: u32,
     pub resolution_h: u32,

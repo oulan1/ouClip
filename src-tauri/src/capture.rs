@@ -525,6 +525,12 @@ impl CaptureEngine {
         } else {
             self.ring.lock().stats()
         };
+        let audio_ram = if self.native.active.load(Ordering::SeqCst) {
+            self.native.sys_pcm.lock().ram_bytes() + self.native.mic_pcm.lock().ram_bytes()
+        } else {
+            0
+        };
+        let process_ram = crate::sysinfo::detect_process_ram_bytes();
         let (w, h, _hz) = *self.current_mode.lock();
         let cfg = self.config.lock().clone();
         let rec_active = self.flags.recording_active.load(Ordering::SeqCst);
@@ -543,6 +549,8 @@ impl CaptureEngine {
             recording_elapsed_sec: rec_elapsed,
             buffer_duration_sec: buf_dur,
             buffer_ram_bytes: buf_ram,
+            audio_ram_bytes: audio_ram,
+            process_ram_bytes: process_ram,
             active_encoder: self.active_encoder.lock().clone(),
             resolution_w: w,
             resolution_h: h,
@@ -606,6 +614,7 @@ impl CaptureEngine {
         self.native.video_ring.lock().set_disk_spill(ring_spill);
         self.native.sys_pcm.lock().set_max_seconds(new_cfg.buffer_seconds);
         self.native.mic_pcm.lock().set_max_seconds(new_cfg.buffer_seconds);
+        self.native.mic_pcm.lock().set_enabled(new_cfg.audio_mode == AudioMode::SystemAndMic);
         self.flags.native_fallback.store(false, Ordering::SeqCst);
 
         if needs_restart

@@ -1,7 +1,7 @@
 export type AspectMode = "stretch16x9" | "original";
 export type AudioMode = "system_only" | "system_and_mic";
 export type BufferMode = "ram" | "low_ram";
-export type MicDenoise = "off" | "light" | "medium" | "strong" | "krisp";
+export type MicDenoise = "off" | "light" | "medium" | "strong" | "ou";
 
 export interface MicPreviewResult {
   raw_url: string;
@@ -116,6 +116,8 @@ export interface CaptureStatus {
   recording_elapsed_sec: number;
   buffer_duration_sec: number;
   buffer_ram_bytes: number;
+  audio_ram_bytes: number;
+  process_ram_bytes: number;
   active_encoder: string;
   resolution_w: number;
   resolution_h: number;

@@ -85,25 +85,24 @@ pub fn estimate_ram_usage(
     let effective_mbps = video_mbps + audio_mbps;
     let estimated_mb = match cfg.buffer_mode {
         BufferMode::LowRam => {
-            // Only the active ~1s GOP + 4:1 IMA-ADPCM audio ring (~48 KB/s/track) live in RAM.
-            let active_gop_bytes = (video_mbps as f64) * 1_000_000.0 / 8.0 * 1.25;
-            let tracks = match cfg.audio_mode {
-                AudioMode::SystemOnly => 1.0,
-                AudioMode::SystemAndMic => 2.0,
+            // Only the active ~2s GOP + compact 4:1 IMA-ADPCM audio ring live in RAM.
+            let active_gop_bytes = (video_mbps as f64) * 1_000_000.0 / 8.0 * 2.0;
+            let adpcm_bytes = match cfg.audio_mode {
+                AudioMode::SystemOnly => 48_800.0 * ((cfg.buffer_seconds as f64) + 2.0),
+                // System (48 kHz stereo = 48.8 KB/s) + Mic (24 kHz mono = 12.4 KB/s).
+                AudioMode::SystemAndMic => (48_800.0 + 12_400.0) * ((cfg.buffer_seconds as f64) + 2.0),
             };
-            let adpcm_bytes = tracks * 48_800.0 * ((cfg.buffer_seconds as f64) + 2.0);
             ((active_gop_bytes + adpcm_bytes) / (1024.0 * 1024.0)).ceil().max(4.0) as u64
         }
         BufferMode::Ram => {
-            // Flat GOP arena (~4% overhead) + 4:1 IMA-ADPCM audio ring (~48 KB/s/track).
+            // Flat GOP arena (~3% overhead) + compact 4:1 IMA-ADPCM audio ring.
             let video_bytes = ((video_mbps as f64) * 1_000_000.0 / 8.0)
-                * ((cfg.buffer_seconds as f64) + 3.0)
-                * 1.04;
-            let tracks = match cfg.audio_mode {
-                AudioMode::SystemOnly => 1.0,
-                AudioMode::SystemAndMic => 2.0,
+                * ((cfg.buffer_seconds as f64) + 2.5)
+                * 1.03;
+            let adpcm_bytes = match cfg.audio_mode {
+                AudioMode::SystemOnly => 48_800.0 * ((cfg.buffer_seconds as f64) + 2.0),
+                AudioMode::SystemAndMic => (48_800.0 + 12_400.0) * ((cfg.buffer_seconds as f64) + 2.0),
             };
-            let adpcm_bytes = tracks * 48_800.0 * ((cfg.buffer_seconds as f64) + 2.0);
             ((video_bytes + adpcm_bytes) / (1024.0 * 1024.0)).ceil() as u64
         }
     };
@@ -164,7 +163,7 @@ pub fn build_recommendations(
             CodecPref::Auto,
             QualityPreset::Balanced,
             format!(
-                "{gpu_name}: AV1 NVENC (CQ 24) · {}×{} · {fps} FPS · {buffer_seconds} с — минимальный вес и 0% нагрузки на CPU",
+                "{gpu_name}: AV1 · {}×{} · {fps} FPS · {buffer_seconds} с — минимальный вес",
                 native_w, native_h
             ),
         )
@@ -173,7 +172,7 @@ pub fn build_recommendations(
             CodecPref::Hevc,
             QualityPreset::Balanced,
             format!(
-                "{gpu_name}: аппаратный HEVC · {fps} FPS · {buffer_seconds} с — сжатие ~2× без заметных потерь"
+                "{gpu_name}: HEVC · {fps} FPS · {buffer_seconds} с — компактный размер и чёткая картинка"
             ),
         )
     } else {
@@ -181,7 +180,7 @@ pub fn build_recommendations(
             CodecPref::H264,
             QualityPreset::Compact,
             format!(
-                "{gpu_name}: совместимый H.264 · {fps} FPS · {buffer_seconds} с — стабильный захват"
+                "{gpu_name}: H.264 · {fps} FPS · {buffer_seconds} с — стабильный захват"
             ),
         )
     };

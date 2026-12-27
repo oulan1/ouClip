@@ -23,6 +23,7 @@ import type {
   AudioDeviceInfo,
   AudioMode,
   BufferMode,
+  CaptureStatus,
   CodecPref,
   HardwareInfo,
   MicDenoise,
@@ -36,6 +37,7 @@ import type {
 interface SettingsViewProps {
   config: AppConfig;
   hardware: HardwareInfo;
+  status: CaptureStatus | null;
   appVersion: string;
   audioOutputs: AudioDeviceInfo[];
   audioInputs: AudioDeviceInfo[];
@@ -52,9 +54,94 @@ const BUFFER_OPTIONS = [15, 30, 60, 90, 120, 180, 300];
 const FPS_OPTIONS = [30, 60, 120, 144, 165, 240];
 const DISCORD_PRESETS = [9.5, 19.5, 49];
 
+const BUFFER_MODES: { value: BufferMode; label: string; tip: string }[] = [
+  {
+    value: "ram",
+    label: "ОЗУ",
+    tip: "Весь буфер хранится в оперативной памяти. Без записи на диск и с мгновенным сохранением.",
+  },
+  {
+    value: "low_ram",
+    label: "Минимум ОЗУ",
+    tip: "В памяти остаётся только последняя секунда. Остальное пишется во временный кэш и удаляется автоматически.",
+  },
+];
+
+const DENOISE_MODES: { value: MicDenoise; label: string; tip: string }[] = [
+  { value: "off", label: "Выкл", tip: "Запись микрофона без обработки." },
+  { value: "light", label: "Лёгкое", tip: "Срезает низкий гул и шипение с минимальным вмешательством в голос." },
+  { value: "medium", label: "Баланс", tip: "Мягкое нейросетевое подавление фонового шума и клавиатуры." },
+  { value: "strong", label: "Сильное", tip: "Плотная очистка голоса от фона без обрезания тихих слов." },
+  { value: "ou", label: "ou", tip: "Максимальная изоляция речи и подавление любых посторонних шумов." },
+];
+
+const QUALITY_TIPS: Record<QualityPreset, string> = {
+  high: "Высокая чёткость и больший размер буфера.",
+  balanced: "Оптимальное соотношение чёткости и веса файла.",
+  compact: "Минимальный размер клипов и буфера в памяти.",
+  custom: "Фиксированный целевой битрейт вручную.",
+};
+
+function fmtMemMb(mb: number): string {
+  if (mb >= 1024) return `${(mb / 1024).toFixed(2)} ГБ`;
+  if (mb >= 10) return `${Math.round(mb)} МБ`;
+  return `${mb.toFixed(1)} МБ`;
+}
+
+function fmtBytes(bytes: number): string {
+  return fmtMemMb(bytes / (1024 * 1024));
+}
+
+function HoverPill<T extends string>({
+  active,
+  label,
+  tip,
+  onClick,
+}: {
+  active: boolean;
+  label: string;
+  tip: string;
+  onClick: (v?: T) => void;
+}) {
+  return (
+    <div className="group relative inline-flex">
+      <button
+        type="button"
+        onClick={() => onClick()}
+        className="m3-state h-8 rounded-full border px-3 text-[12px] font-medium whitespace-nowrap"
+        style={{
+          backgroundColor: active
+            ? "var(--md-sys-color-primary-container)"
+            : "transparent",
+          color: active
+            ? "var(--md-sys-color-on-primary-container)"
+            : "var(--md-sys-color-on-surface-variant)",
+          borderColor: active
+            ? "transparent"
+            : "var(--md-sys-color-outline-variant)",
+        }}
+      >
+        {label}
+      </button>
+      <div
+        role="tooltip"
+        className="pointer-events-none invisible absolute bottom-[calc(100%+8px)] right-0 z-40 w-[230px] translate-y-1 rounded-[12px] border px-3 py-2 text-[11.5px] leading-snug opacity-0 shadow-xl transition-all duration-150 group-hover:visible group-hover:translate-y-0 group-hover:opacity-100"
+        style={{
+          backgroundColor: "#2B2930",
+          borderColor: "rgba(208, 188, 255, 0.22)",
+          color: "#E6E0E9",
+        }}
+      >
+        {tip}
+      </div>
+    </div>
+  );
+}
+
 export function SettingsView({
   config,
   hardware,
+  status,
   appVersion,
   audioOutputs,
   audioInputs,
@@ -325,24 +412,92 @@ export function SettingsView({
             borderColor: "rgba(208, 188, 255, 0.08)",
           }}
         >
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2">
               <Video size={17} style={{ color: "var(--md-sys-color-primary)" }} />
               <h3 className="text-[15px] font-semibold">Видео и буфер отката</h3>
             </div>
-            <div
-              className="inline-flex items-center gap-2 rounded-full border px-3 py-1 text-[12.5px] font-semibold tabular-nums"
-              style={{
-                backgroundColor: "var(--md-sys-color-surface-container-high)",
-                borderColor: "rgba(208, 188, 255, 0.25)",
-                color: "var(--md-sys-color-primary)",
-              }}
-            >
-              ≈ {ramEst.estimated_mb} МБ ОЗУ
-              <span className="font-normal text-[#CAC4D0]">
-                ({ramEst.percent_of_ram}% · ~{ramEst.effective_mbps} Мбит/с)
-              </span>
-            </div>
+            {(() => {
+              const liveVideoBytes = status?.buffer_ram_bytes ?? 0;
+              const liveAudioBytes = status?.audio_ram_bytes ?? 0;
+              const liveProcBytes = status?.process_ram_bytes ?? 0;
+              const pct = ramEst.percent_of_ram;
+              const barColor =
+                pct >= 25
+                  ? "var(--md-sys-color-error)"
+                  : pct >= 10
+                    ? "#FFD8A8"
+                    : "var(--md-sys-color-primary)";
+              return (
+                <div className="group relative flex flex-col items-end">
+                  <div
+                    className="inline-flex items-center gap-2.5 rounded-full border px-3 py-1 text-[12px] font-semibold tabular-nums"
+                    style={{
+                      backgroundColor: "var(--md-sys-color-surface-container-high)",
+                      borderColor: "rgba(208, 188, 255, 0.25)",
+                      color: barColor,
+                    }}
+                  >
+                    <span>≈ {fmtMemMb(ramEst.estimated_mb)}</span>
+                    <span className="h-3 w-px bg-[rgba(208,188,255,0.2)]" />
+                    <span className="font-normal text-[#CAC4D0]">
+                      {liveProcBytes > 0
+                        ? `сейчас ${fmtBytes(liveProcBytes)}`
+                        : `${pct}%`}
+                    </span>
+                    <span className="hidden h-1.5 w-14 overflow-hidden rounded-full bg-[rgba(255,255,255,0.08)] sm:inline-flex">
+                      <span
+                        className="h-full rounded-full transition-all duration-300"
+                        style={{
+                          width: `${Math.min(100, Math.max(4, pct * 3.2))}%`,
+                          backgroundColor: barColor,
+                        }}
+                      />
+                    </span>
+                  </div>
+                  <div
+                    role="tooltip"
+                    className="pointer-events-none invisible absolute right-0 top-[calc(100%+8px)] z-40 w-[250px] translate-y-1 rounded-[14px] border p-3 text-[11.5px] leading-relaxed opacity-0 shadow-xl transition-all duration-150 group-hover:visible group-hover:translate-y-0 group-hover:opacity-100"
+                    style={{
+                      backgroundColor: "#2B2930",
+                      borderColor: "rgba(208, 188, 255, 0.22)",
+                      color: "#E6E0E9",
+                    }}
+                  >
+                    <div className="mb-1.5 font-semibold text-[#EADDFF]">Потребление памяти</div>
+                    <div className="space-y-0.5 tabular-nums text-[#CAC4D0]">
+                      <div className="flex justify-between">
+                        <span>Прогноз буфера</span>
+                        <span className="text-[#E6E0E9]">{fmtMemMb(ramEst.estimated_mb)}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span>Доля от всей ОЗУ</span>
+                        <span className="text-[#E6E0E9]">{pct}%</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span>Расчётный поток</span>
+                        <span className="text-[#E6E0E9]">{ramEst.effective_mbps} Мбит/с</span>
+                      </div>
+                      <div className="my-1 h-px bg-[rgba(208,188,255,0.12)]" />
+                      <div className="flex justify-between">
+                        <span>Видео в ОЗУ сейчас</span>
+                        <span className="text-[#E6E0E9]">{fmtBytes(liveVideoBytes)}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span>Звук в ОЗУ сейчас</span>
+                        <span className="text-[#E6E0E9]">{fmtBytes(liveAudioBytes)}</span>
+                      </div>
+                      {liveProcBytes > 0 && (
+                        <div className="flex justify-between">
+                          <span>Весь процесс ouClip</span>
+                          <span className="text-[#E6E0E9]">{fmtBytes(liveProcBytes)}</span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
           </div>
 
           <div
@@ -352,8 +507,8 @@ export function SettingsView({
               title="Длительность отката"
               description={
                 config.buffer_mode === "low_ram"
-                  ? "В ОЗУ держится только активная 1 с — остальное во временном кэше (автоудаление)"
-                  : "Буфер хранится только в оперативной памяти (не изнашивает SSD)"
+                  ? "В памяти держится только последняя секунда"
+                  : "Буфер хранится в оперативной памяти без записи на диск"
               }
               control={
                 <div className="flex flex-wrap justify-end gap-1">
@@ -387,24 +542,25 @@ export function SettingsView({
 
             <SettingRow
               title="Режим буфера"
-              description="«Ультра-низкое ОЗУ» работает как ShadowPlay (~10–25 МБ ОЗУ даже на 5 мин 1440p120)"
+              description="Наведи на режим, чтобы посмотреть отличие"
               control={
-                <M3Select<BufferMode>
-                  className="min-w-[260px]"
-                  value={config.buffer_mode}
-                  ariaLabel="Режим буфера"
-                  onChange={(v) => patch({ buffer_mode: v })}
-                  options={[
-                    { value: "ram", label: "Только ОЗУ (0 износа SSD)" },
-                    { value: "low_ram", label: "Ультра-низкое ОЗУ (как ShadowPlay)" },
-                  ]}
-                />
+                <div className="flex flex-wrap justify-end gap-1.5">
+                  {BUFFER_MODES.map((m) => (
+                    <HoverPill
+                      key={m.value}
+                      active={config.buffer_mode === m.value}
+                      label={m.label}
+                      tip={m.tip}
+                      onClick={() => patch({ buffer_mode: m.value })}
+                    />
+                  ))}
+                </div>
               }
             />
 
             <SettingRow
               title="Сжимать без потери качества"
-              description="Аппаратный AV1 / HEVC NVENC (CQ 22–25) — вес ~в 2 раза меньше при визуально той же картинке"
+              description="Аппаратный AV1 или HEVC — файлы примерно вдвое меньше при том же качестве"
               control={
                 <M3Switch
                   checked={config.compress_lossless}
@@ -512,7 +668,7 @@ export function SettingsView({
 
             <SettingRow
               title="Кодек"
-              description="Auto выбирает AV1 NVENC (при поддержке), затем HEVC / H.264"
+              description="Auto выбирает лучший аппаратный кодек: AV1, HEVC или H.264"
               control={
                 <M3Select<CodecPref>
                   className="min-w-[165px]"
@@ -522,7 +678,7 @@ export function SettingsView({
                   options={[
                     { value: "auto", label: "Auto" },
                     { value: "av1", label: "AV1" },
-                    { value: "hevc", label: "HEVC (H.265)" },
+                    { value: "hevc", label: "HEVC" },
                     { value: "h264", label: "H.264" },
                   ]}
                 />
@@ -531,22 +687,28 @@ export function SettingsView({
 
             <SettingRow
               title="Качество / Битрейт"
+              description={QUALITY_TIPS[config.quality_preset]}
               control={
-                <div className="flex items-center gap-2">
-                  <M3Select<QualityPreset>
-                    className="min-w-[175px]"
-                    value={config.quality_preset}
-                    ariaLabel="Качество или битрейт"
-                    onChange={(v) => patch({ quality_preset: v })}
-                    options={[
-                      { value: "high", label: "Высокое (CQ 21)" },
-                      { value: "balanced", label: "Баланс (CQ 24)" },
-                      { value: "compact", label: "Компакт (CQ 28)" },
-                      { value: "custom", label: "Свой битрейт" },
-                    ]}
-                  />
+                <div className="flex flex-wrap items-center justify-end gap-1.5">
+                  {(["high", "balanced", "compact", "custom"] as QualityPreset[]).map((q) => (
+                    <HoverPill
+                      key={q}
+                      active={config.quality_preset === q}
+                      label={
+                        q === "high"
+                          ? "Высокое"
+                          : q === "balanced"
+                            ? "Баланс"
+                            : q === "compact"
+                              ? "Компакт"
+                              : "Свой"
+                      }
+                      tip={QUALITY_TIPS[q]}
+                      onClick={() => patch({ quality_preset: q })}
+                    />
+                  ))}
                   {config.quality_preset === "custom" && (
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-1.5 pl-1">
                       <input
                         type="number"
                         min={2}
@@ -570,16 +732,16 @@ export function SettingsView({
             />
 
             <SettingRow
-              title="Режим 4:3 / нестандартных разрешений"
-              description="Корректная обработка CS2 Stretched (1280×960 / 1440×1080) без чёрных полос"
+              title="Режим 4:3"
+              description="Подходит для CS2 в 1280×960 и 1440×1080 без чёрных полос"
               control={
                 <M3Select<AspectMode>
-                  className="min-w-[260px]"
+                  className="min-w-[230px]"
                   value={config.aspect_mode}
                   ariaLabel="Режим 4:3"
                   onChange={(v) => patch({ aspect_mode: v })}
                   options={[
-                    { value: "stretch16x9", label: "Растянуть до 16:9 (CS2 Stretched)" },
+                    { value: "stretch16x9", label: "Растянуть до 16:9" },
                     { value: "original", label: "Оригинальные пропорции" },
                   ]}
                 />
@@ -606,16 +768,16 @@ export function SettingsView({
           >
             <SettingRow
               title="Источники записи"
-              description="Микрофон пишется во 2-ю дорожку: слышно в плеере ouClip и при экспорте/отправке (обычный плеер Windows играет только 1-ю)"
+              description="Микрофон сохраняется второй дорожкой — слышен в плеере ouClip и после экспорта"
               control={
                 <M3Select<AudioMode>
-                  className="min-w-[250px]"
+                  className="min-w-[220px]"
                   value={config.audio_mode}
                   ariaLabel="Источники записи"
                   onChange={(v) => patch({ audio_mode: v })}
                   options={[
-                    { value: "system_and_mic", label: "Система + микрофон (2 дорожки)" },
-                    { value: "system_only", label: "Только система (1 дорожка)" },
+                    { value: "system_and_mic", label: "Система и микрофон" },
+                    { value: "system_only", label: "Только система" },
                   ]}
                 />
               }
@@ -657,21 +819,19 @@ export function SettingsView({
 
                 <SettingRow
                   title="Шумоподавление микрофона"
-                  description="Встроенная нейросеть RNNoise (офлайн, 0% CPU в играх) — можно записать 5 с и сравнить A/B"
+                  description="Встроенная обработка голоса без дополнительных драйверов"
                   control={
-                    <M3Select<MicDenoise>
-                      className="min-w-[260px]"
-                      value={config.mic_denoise}
-                      ariaLabel="Шумоподавление микрофона"
-                      onChange={(v) => void handleDenoiseChange(v)}
-                      options={[
-                        { value: "off", label: "Выключено" },
-                        { value: "light", label: "Лёгкое (гул ПК)" },
-                        { value: "medium", label: "Баланс (RNNoise)" },
-                        { value: "strong", label: "Сильное (студийное, RNNoise)" },
-                        { value: "krisp", label: "ИИ-подавление (как Krisp)" },
-                      ]}
-                    />
+                    <div className="flex flex-wrap justify-end gap-1.5">
+                      {DENOISE_MODES.map((d) => (
+                        <HoverPill
+                          key={d.value}
+                          active={config.mic_denoise === d.value}
+                          label={d.label}
+                          tip={d.tip}
+                          onClick={() => void handleDenoiseChange(d.value)}
+                        />
+                      ))}
+                    </div>
                   }
                 />
 
@@ -832,7 +992,7 @@ export function SettingsView({
           >
             <SettingRow
               title="Невидимый на записи оверлей"
-              description="WDA_EXCLUDEFROMCAPTURE · всплывает на 2 сек без звука и без постоянных точек"
+              description="Всплывает на 2 сек без звука и скрыт от захвата экрана"
               control={
                 <div className="flex items-center gap-3">
                   <button

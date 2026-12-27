@@ -391,6 +391,7 @@ export function App() {
           <SettingsView
             config={config}
             hardware={hardware}
+            status={status}
             appVersion={appVersion}
             audioOutputs={audioOutputs}
             audioInputs={audioInputs}

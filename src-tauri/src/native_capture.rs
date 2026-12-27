@@ -497,7 +497,8 @@ fn decode_ima_block_stereo(blk: &[u8], out_s16le: &mut Vec<u8>) {
     }
 }
 
-/// Flat single-allocation 4:1 IMA-ADPCM circular ring buffer (~4.65 MB per 100s per track).
+/// Flat single-allocation 4:1 IMA-ADPCM circular ring buffer.
+/// Stereo 48 kHz = 48.8 KB/s (~4.4 MB/90s); Mono 48 kHz (mic) = 24.4 KB/s (~2.2 MB/90s).
 pub struct PcmRingBuffer {
     buf: Vec<u8>,
     slot_ts: Vec<i64>,
@@ -509,30 +510,99 @@ pub struct PcmRingBuffer {
     idx_l: i32,
     pred_r: i32,
     idx_r: i32,
+    mono: bool,
+    enabled: bool,
+}
+
+const ADPCM_MONO_BLOCK_BYTES: usize = 4 + ADPCM_BLOCK_FRAMES / 2; // 244 bytes / 10ms @ 48kHz mono
+
+fn encode_ima_block_mono(
+    pcm: &[i16],
+    pred: &mut i32,
+    idx: &mut i32,
+    out: &mut [u8],
+) {
+    out[0..2].copy_from_slice(&(*pred as i16).to_le_bytes());
+    out[2] = *idx as u8;
+    out[3] = 0;
+    for i in 0..(ADPCM_BLOCK_FRAMES / 2) {
+        let n0 = ima_encode_sample(pcm[i * 2], pred, idx);
+        let n1 = ima_encode_sample(pcm[i * 2 + 1], pred, idx);
+        out[4 + i] = (n0 & 0x0F) | ((n1 & 0x0F) << 4);
+    }
+}
+
+fn decode_ima_block_mono(blk: &[u8], out_s16le: &mut Vec<u8>) {
+    let mut pred = i16::from_le_bytes([blk[0], blk[1]]) as i32;
+    let mut idx = (blk[2] as i32).clamp(0, 88);
+    for i in 0..(ADPCM_BLOCK_FRAMES / 2) {
+        let b = blk[4 + i];
+        let s0 = ima_decode_sample(b & 0x0F, &mut pred, &mut idx);
+        let s1 = ima_decode_sample((b >> 4) & 0x0F, &mut pred, &mut idx);
+        out_s16le.extend_from_slice(&s0.to_le_bytes());
+        out_s16le.extend_from_slice(&s1.to_le_bytes());
+    }
 }
 
 impl PcmRingBuffer {
     pub fn new(max_seconds: u32) -> Self {
-        let cap_slots = ((max_seconds.max(10) as usize) + 6) * 100;
+        Self::with_mode(max_seconds, false, true)
+    }
+
+    pub fn new_mono(max_seconds: u32, enabled: bool) -> Self {
+        Self::with_mode(max_seconds, true, enabled)
+    }
+
+    fn with_mode(max_seconds: u32, mono: bool, enabled: bool) -> Self {
+        let block_bytes = if mono { ADPCM_MONO_BLOCK_BYTES } else { ADPCM_BLOCK_BYTES };
+        let cap_slots = ((max_seconds.max(10) as usize) + 4) * 100;
+        let alloc_slots = if enabled { cap_slots } else { 0 };
         Self {
-            buf: vec![0u8; cap_slots * ADPCM_BLOCK_BYTES],
-            slot_ts: vec![0i64; cap_slots],
+            buf: vec![0u8; alloc_slots * block_bytes],
+            slot_ts: vec![0i64; alloc_slots],
             cap_slots,
             write_idx: 0,
             count: 0,
-            pending: Vec::with_capacity(ADPCM_BLOCK_SAMPLES * 2),
+            pending: Vec::with_capacity(if enabled { ADPCM_BLOCK_SAMPLES } else { 0 }),
             pred_l: 0,
             idx_l: 0,
             pred_r: 0,
             idx_r: 0,
+            mono,
+            enabled,
+        }
+    }
+
+    fn block_bytes(&self) -> usize {
+        if self.mono { ADPCM_MONO_BLOCK_BYTES } else { ADPCM_BLOCK_BYTES }
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        if self.enabled == enabled {
+            return;
+        }
+        self.enabled = enabled;
+        self.write_idx = 0;
+        self.count = 0;
+        self.pending.clear();
+        self.pred_l = 0;
+        self.idx_l = 0;
+        self.pred_r = 0;
+        self.idx_r = 0;
+        if enabled {
+            let bb = self.block_bytes();
+            self.buf = vec![0u8; self.cap_slots * bb];
+            self.slot_ts = vec![0i64; self.cap_slots];
+        } else {
+            self.buf = Vec::new();
+            self.slot_ts = Vec::new();
+            self.pending.shrink_to_fit();
         }
     }
 
     pub fn set_max_seconds(&mut self, max_seconds: u32) {
-        let new_cap = ((max_seconds.max(10) as usize) + 6) * 100;
+        let new_cap = ((max_seconds.max(10) as usize) + 4) * 100;
         if new_cap != self.cap_slots {
-            self.buf = vec![0u8; new_cap * ADPCM_BLOCK_BYTES];
-            self.slot_ts = vec![0i64; new_cap];
             self.cap_slots = new_cap;
             self.write_idx = 0;
             self.count = 0;
@@ -541,6 +611,11 @@ impl PcmRingBuffer {
             self.idx_l = 0;
             self.pred_r = 0;
             self.idx_r = 0;
+            if self.enabled {
+                let bb = self.block_bytes();
+                self.buf = vec![0u8; new_cap * bb];
+                self.slot_ts = vec![0i64; new_cap];
+            }
         }
     }
 
@@ -558,41 +633,65 @@ impl PcmRingBuffer {
         (self.buf.len() + self.slot_ts.len() * 8) as u64
     }
 
-    /// Pushes interleaved stereo 48 kHz `i16` samples into the flat ADPCM ring (zero allocs).
+    /// Pushes interleaved stereo 48 kHz `i16` samples into the flat ADPCM ring (downmixes if mono).
     pub fn push_s16_samples(&mut self, ts_ms: i64, samples: &[i16]) {
-        if samples.is_empty() {
+        if !self.enabled || samples.is_empty() || self.cap_slots == 0 || self.buf.is_empty() {
             return;
         }
-        self.pending.extend_from_slice(samples);
+        if self.mono {
+            for lr in samples.chunks_exact(2) {
+                let m = ((lr[0] as i32 + lr[1] as i32) / 2) as i16;
+                self.pending.push(m);
+            }
+        } else {
+            self.pending.extend_from_slice(samples);
+        }
+        let need = if self.mono { ADPCM_BLOCK_FRAMES } else { ADPCM_BLOCK_SAMPLES };
+        let bb = self.block_bytes();
         let mut consumed = 0usize;
-        while self.pending.len() - consumed >= ADPCM_BLOCK_SAMPLES {
+        while self.pending.len() - consumed >= need {
             let slot = self.write_idx;
-            let start = slot * ADPCM_BLOCK_BYTES;
-            encode_ima_block_stereo(
-                &self.pending[consumed..consumed + ADPCM_BLOCK_SAMPLES],
-                &mut self.pred_l,
-                &mut self.idx_l,
-                &mut self.pred_r,
-                &mut self.idx_r,
-                &mut self.buf[start..start + ADPCM_BLOCK_BYTES],
-            );
+            let start = slot * bb;
+            if self.mono {
+                encode_ima_block_mono(
+                    &self.pending[consumed..consumed + need],
+                    &mut self.pred_l,
+                    &mut self.idx_l,
+                    &mut self.buf[start..start + bb],
+                );
+            } else {
+                encode_ima_block_stereo(
+                    &self.pending[consumed..consumed + need],
+                    &mut self.pred_l,
+                    &mut self.idx_l,
+                    &mut self.pred_r,
+                    &mut self.idx_r,
+                    &mut self.buf[start..start + bb],
+                );
+            }
             self.slot_ts[slot] = ts_ms;
             self.write_idx = (slot + 1) % self.cap_slots;
             if self.count < self.cap_slots {
                 self.count += 1;
             }
-            consumed += ADPCM_BLOCK_SAMPLES;
+            consumed += need;
         }
         if consumed > 0 {
             self.pending.drain(0..consumed);
         }
     }
 
-    /// Decodes matching 10ms IMA-ADPCM blocks back to raw 48 kHz stereo `s16le` PCM.
+    /// Decodes matching 10ms IMA-ADPCM blocks back to raw 48 kHz `s16le` PCM.
     pub fn snapshot_range(&self, start_ms: i64, end_ms: i64) -> Vec<u8> {
+        let ch_bytes = if self.mono { 2usize } else { 4usize };
         let target_ms = (end_ms - start_ms).max(0) as usize;
-        let expected_bytes = (target_ms * 48_000 * 4) / 1000;
-        let mut out = Vec::with_capacity(expected_bytes + 19_200);
+        let expected_bytes = (target_ms * 48_000 * ch_bytes) / 1000;
+        let mut out = Vec::with_capacity(expected_bytes + 9_600);
+        if !self.enabled || self.buf.is_empty() || self.cap_slots == 0 {
+            out.resize((expected_bytes / ch_bytes) * ch_bytes, 0);
+            return out;
+        }
+        let bb = self.block_bytes();
         let oldest = (self.write_idx + self.cap_slots - self.count) % self.cap_slots;
         let mut first_seen: Option<i64> = None;
 
@@ -609,15 +708,19 @@ impl PcmRingBuffer {
                 first_seen = Some(ts);
                 if ts > start_ms + 25 {
                     let lead_ms = ((ts - start_ms) as usize).min(target_ms);
-                    let pad = ((lead_ms * 48 * 4) / 4) * 4;
+                    let pad = ((lead_ms * 48 * ch_bytes) / ch_bytes) * ch_bytes;
                     out.resize(pad, 0);
                 }
             }
-            let start = idx * ADPCM_BLOCK_BYTES;
-            decode_ima_block_stereo(&self.buf[start..start + ADPCM_BLOCK_BYTES], &mut out);
+            let start = idx * bb;
+            if self.mono {
+                decode_ima_block_mono(&self.buf[start..start + bb], &mut out);
+            } else {
+                decode_ima_block_stereo(&self.buf[start..start + bb], &mut out);
+            }
         }
         if out.is_empty() {
-            out.resize((expected_bytes / 4) * 4, 0);
+            out.resize((expected_bytes / ch_bytes) * ch_bytes, 0);
         }
         out
     }
@@ -653,7 +756,7 @@ impl NativeState {
                 disk_spill_dir,
             ))),
             sys_pcm: Arc::new(Mutex::new(PcmRingBuffer::new(buffer_seconds))),
-            mic_pcm: Arc::new(Mutex::new(PcmRingBuffer::new(buffer_seconds))),
+            mic_pcm: Arc::new(Mutex::new(PcmRingBuffer::new_mono(buffer_seconds, true))),
             manual: Arc::new(Mutex::new(None)),
             active: AtomicBool::new(false),
         }
@@ -778,7 +881,7 @@ pub fn mux_native_to_mp4(
     cmd.args(["-f", codec.ffmpeg_format(), "-i"]).arg(&v_path);
     cmd.args(["-f", "s16le", "-ar", "48000", "-ac", "2", "-i"]).arg(&s_path);
     if let Some(mp) = &m_path {
-        cmd.args(["-f", "s16le", "-ar", "48000", "-ac", "2", "-i"]).arg(mp);
+        cmd.args(["-f", "s16le", "-ar", "48000", "-ac", "1", "-i"]).arg(mp);
     }
 
     cmd.args(["-map", "0:v:0", "-map", "1:a:0"]);
@@ -985,12 +1088,13 @@ pub fn run_native_session(
         ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
         ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER,
         D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC,
-        D3D11_COMPARISON_NEVER, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-        D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FILTER_MIN_MAG_MIP_POINT,
-        D3D11_FORMAT_SUPPORT_RENDER_TARGET,
-        D3D11_RTV_DIMENSION_TEXTURE2D, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
-        D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_RTV, D3D11_TEX2D_SRV,
-        D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
+        D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+        D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_FORMAT_SUPPORT_RENDER_TARGET,
+        D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_RTV_DIMENSION_TEXTURE2D,
+        D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_RTV,
+        D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP,
+        D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIEWPORT,
         D3D11_RENDER_TARGET_VIEW_DESC, D3D11_RENDER_TARGET_VIEW_DESC_0,
         D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
     };
@@ -1016,7 +1120,7 @@ pub fn run_native_session(
         MFTEnumEx, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
         MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
         MFVideoTransferMatrix_BT709, MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT,
-        MF_EVENT_FLAG_NO_WAIT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+        MF_EVENT_FLAG_NO_WAIT, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
         MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
         MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
         MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
@@ -1024,7 +1128,8 @@ pub fn run_native_session(
         MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
         MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
         MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-        MFT_REGISTER_TYPE_INFO, MFSTARTUP_FULL, CODECAPI_AVEncCommonMeanBitRate,
+        MFT_REGISTER_TYPE_INFO, MFSTARTUP_FULL, CODECAPI_AVEncCommonBufferSize,
+        CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
         CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonQualityVsSpeed,
         CODECAPI_AVEncCommonRateControlMode,
         CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
@@ -1334,14 +1439,14 @@ float3 sample_sdr(float2 uv) {
         device.CreateBuffer(&cb_desc, None, Some(&mut cbuf)).map_err(|e| format!("CreateCB: {e}"))?;
         let cbuf = cbuf.ok_or("CB None")?;
 
-        // Create 6-slot NV12 texture pool with dual R8_UNORM (Y) and R8G8_UNORM (UV) RTVs.
+        // Create 4-slot NV12 texture pool with dual R8_UNORM (Y) and R8G8_UNORM (UV) RTVs.
         struct Nv12Slot {
             tex: ID3D11Texture2D,
             rtv_y: ID3D11RenderTargetView,
             rtv_uv: ID3D11RenderTargetView,
         }
-        let mut nv12_pool = Vec::with_capacity(6);
-        for _ in 0..6 {
+        let mut nv12_pool = Vec::with_capacity(4);
+        for _ in 0..4 {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: out_w,
                 Height: out_h,
@@ -1397,7 +1502,7 @@ float3 sample_sdr(float2 uv) {
             ((est.effective_mbps * 1_000_000.0) as u32).clamp(4_000_000, 120_000_000)
         };
 
-        let activate_encoder = |codec: NativeCodec| -> Result<(IMFTransform, bool), String> {
+        let activate_encoder = |codec: NativeCodec| -> Result<(IMFTransform, bool, bool), String> {
             let out_subtype = match codec {
                 NativeCodec::Av1 => MFVideoFormat_AV1,
                 NativeCodec::Hevc => MFVideoFormat_HEVC,
@@ -1429,117 +1534,182 @@ float3 sample_sdr(float2 uv) {
                 }
                 return Err(format!("No HW encoder MFT for {codec:?}"));
             }
-            let first = std::ptr::read(ptr);
-            for i in 1..count as usize {
-                let _ = std::ptr::read(ptr.add(i));
-            }
-            CoTaskMemFree(Some(ptr as _));
-            let act = first.ok_or_else(|| "Empty MFT activate".to_string())?;
-            let mft: IMFTransform = act
-                .ActivateObject()
-                .map_err(|e| format!("ActivateObject: {e}"))?;
-
-            let attrs = mft.GetAttributes().map_err(|e| format!("GetAttributes: {e}"))?;
-            let is_async = attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0;
-            if is_async {
-                attrs
-                    .SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)
-                    .map_err(|e| format!("Unlock async: {e}"))?;
-            }
-            let d3d_aware = attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) != 0;
-            let mgr_unk: windows::core::IUnknown = mgr.cast().map_err(|e| format!("mgr cast: {e}"))?;
-            let mgr_hr = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr_unk.as_raw() as usize);
-            if mgr_hr.is_err() && !d3d_aware {
-                return Err(format!("MFT is not D3D11-aware for {codec:?}"));
-            }
-            mgr_hr.map_err(|e| format!("SET_D3D_MANAGER: {e}"))?;
-
-            // Output media type MUST be set before input media type on HW encoder MFTs.
-            let out_mt: IMFMediaType = MFCreateMediaType().map_err(|e| format!("CreateOutMT: {e}"))?;
-            out_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.to_string())?;
-            out_mt.SetGUID(&MF_MT_SUBTYPE, &out_subtype).map_err(|e| e.to_string())?;
-            out_mt.SetUINT32(&MF_MT_AVG_BITRATE, avg_bps).map_err(|e| e.to_string())?;
-            out_mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32).map_err(|e| e.to_string())?;
-            out_mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(out_w, out_h)).map_err(|e| e.to_string())?;
-            out_mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1)).map_err(|e| e.to_string())?;
-            out_mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1)).map_err(|e| e.to_string())?;
-            let _ = out_mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
-            let _ = out_mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
-            let _ = out_mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
-            let _ = out_mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
-            mft.SetOutputType(0, &out_mt, 0).map_err(|e| format!("SetOutputType: {e}"))?;
-
-            let in_mt: IMFMediaType = MFCreateMediaType().map_err(|e| format!("CreateInMT: {e}"))?;
-            in_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.to_string())?;
-            in_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).map_err(|e| e.to_string())?;
-            in_mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32).map_err(|e| e.to_string())?;
-            in_mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(out_w, out_h)).map_err(|e| e.to_string())?;
-            in_mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1)).map_err(|e| e.to_string())?;
-            in_mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1)).map_err(|e| e.to_string())?;
-            let _ = in_mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
-            let _ = in_mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
-            let _ = in_mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
-            let _ = in_mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
-            mft.SetInputType(0, &in_mt, 0).map_err(|e| format!("SetInputType: {e}"))?;
-
-            if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
-                let _ = codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
-                let _ = codec_api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
-                let _ = codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(fps));
-                // Bias AMD AMF / Intel QSV / NVIDIA MFTs toward low-overhead real-time speed.
-                let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(33u32));
-                let set_vbr = || {
-                    let _ = codec_api.SetValue(
-                        &CODECAPI_AVEncCommonRateControlMode,
-                        &VARIANT::from(eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32),
-                    );
-                    let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(avg_bps));
-                };
-                if matches!(cfg.quality_preset, QualityPreset::Custom) {
-                    set_vbr();
-                } else {
-                    let q: u32 = match cfg.quality_preset {
-                        QualityPreset::High => 72,
-                        QualityPreset::Balanced => 64,
-                        QualityPreset::Compact => 54,
-                        QualityPreset::Custom => 64,
-                    };
-                    if codec_api
-                        .SetValue(
-                            &CODECAPI_AVEncCommonRateControlMode,
-                            &VARIANT::from(eAVEncCommonRateControlMode_Quality.0 as u32),
-                        )
-                        .is_err()
-                        || codec_api
-                            .SetValue(&CODECAPI_AVEncCommonQuality, &VARIANT::from(q))
-                            .is_err()
-                    {
-                        // Older AMD AMF / Intel QSV MFTs may reject Quality mode — fall back cleanly to VBR.
-                        set_vbr();
-                    }
+            let mut activates = Vec::with_capacity(count as usize);
+            for i in 0..count as usize {
+                if let Some(a) = std::ptr::read(ptr.add(i)) {
+                    activates.push(a);
                 }
             }
+            CoTaskMemFree(Some(ptr as _));
 
-            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
-                .map_err(|e| format!("BEGIN_STREAMING: {e}"))?;
-            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
-                .map_err(|e| format!("START_OF_STREAM: {e}"))?;
+            let mut last_mft_err = format!("No usable HW MFT for {codec:?}");
+            for act in activates {
+                let mft: IMFTransform = match act.ActivateObject() {
+                    Ok(m) => m,
+                    Err(e) => {
+                        last_mft_err = format!("ActivateObject: {e}");
+                        continue;
+                    }
+                };
+                let Ok(attrs) = mft.GetAttributes() else {
+                    last_mft_err = "GetAttributes failed".to_string();
+                    continue;
+                };
+                let is_async = attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0;
+                if is_async && attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1).is_err() {
+                    last_mft_err = "Unlock async failed".to_string();
+                    continue;
+                }
+                // Try zero-copy D3D11 first; if AMD/Intel legacy MFT rejects D3D manager,
+                // stay inside native_capture using CPU staging NV12 (still zero ffmpeg.exe!).
+                let mgr_unk_res: Result<windows::core::IUnknown, _> = mgr.cast();
+                let use_d3d = match mgr_unk_res {
+                    Ok(mgr_unk) => mft
+                        .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr_unk.as_raw() as usize)
+                        .is_ok(),
+                    Err(_) => false,
+                };
 
-            Ok((mft, is_async))
+                // Output media type MUST be set before input media type on HW encoder MFTs.
+                let set_out = |with_color: bool| -> Result<(), String> {
+                    let out_mt: IMFMediaType = MFCreateMediaType().map_err(|e| format!("CreateOutMT: {e}"))?;
+                    out_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.to_string())?;
+                    out_mt.SetGUID(&MF_MT_SUBTYPE, &out_subtype).map_err(|e| e.to_string())?;
+                    out_mt.SetUINT32(&MF_MT_AVG_BITRATE, avg_bps).map_err(|e| e.to_string())?;
+                    out_mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32).map_err(|e| e.to_string())?;
+                    out_mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(out_w, out_h)).map_err(|e| e.to_string())?;
+                    out_mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1)).map_err(|e| e.to_string())?;
+                    out_mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1)).map_err(|e| e.to_string())?;
+                    if with_color {
+                        let _ = out_mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+                        let _ = out_mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+                        let _ = out_mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+                        let _ = out_mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+                    }
+                    mft.SetOutputType(0, &out_mt, 0).map_err(|e| format!("SetOutputType: {e}"))
+                };
+                if let Err(e) = set_out(true).or_else(|_| set_out(false)) {
+                    last_mft_err = e;
+                    continue;
+                }
+
+                let set_in = |with_color: bool| -> Result<(), String> {
+                    let in_mt: IMFMediaType = MFCreateMediaType().map_err(|e| format!("CreateInMT: {e}"))?;
+                    in_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.to_string())?;
+                    in_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).map_err(|e| e.to_string())?;
+                    in_mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32).map_err(|e| e.to_string())?;
+                    in_mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(out_w, out_h)).map_err(|e| e.to_string())?;
+                    in_mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1)).map_err(|e| e.to_string())?;
+                    in_mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1)).map_err(|e| e.to_string())?;
+                    if !use_d3d {
+                        let _ = in_mt.SetUINT32(&MF_MT_DEFAULT_STRIDE, out_w);
+                    }
+                    if with_color {
+                        let _ = in_mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+                        let _ = in_mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+                        let _ = in_mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+                        let _ = in_mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+                    }
+                    mft.SetInputType(0, &in_mt, 0).map_err(|e| format!("SetInputType: {e}"))
+                };
+                if let Err(e) = set_in(true).or_else(|_| set_in(false)) {
+                    last_mft_err = e;
+                    continue;
+                }
+
+                if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
+                    let _ = codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
+                    let _ = codec_api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
+                    // 2-second GOP cuts IDR keyframe RAM overhead ~20-30% and eases iGPU load.
+                    let _ = codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(fps.saturating_mul(2)));
+                    // Microsoft ICodecAPI: 0 = fastest/lowest latency, 100 = slowest/highest quality.
+                    let qvs = if vendor_tag == "nvenc" { 20u32 } else { 0u32 };
+                    let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(qvs));
+                    let max_bps = (avg_bps.saturating_mul(3) / 2).min(150_000_000);
+                    let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_bps));
+                    let _ = codec_api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from((avg_bps / 2).max(1_000_000)));
+                    let set_vbr = || {
+                        let _ = codec_api.SetValue(
+                            &CODECAPI_AVEncCommonRateControlMode,
+                            &VARIANT::from(eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32),
+                        );
+                        let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(avg_bps));
+                    };
+                    if matches!(cfg.quality_preset, QualityPreset::Custom) {
+                        set_vbr();
+                    } else {
+                        let q: u32 = match cfg.quality_preset {
+                            QualityPreset::High => 66,
+                            QualityPreset::Balanced => 58,
+                            QualityPreset::Compact => 48,
+                            QualityPreset::Custom => 58,
+                        };
+                        if codec_api
+                            .SetValue(
+                                &CODECAPI_AVEncCommonRateControlMode,
+                                &VARIANT::from(eAVEncCommonRateControlMode_Quality.0 as u32),
+                            )
+                            .is_err()
+                            || codec_api
+                                .SetValue(&CODECAPI_AVEncCommonQuality, &VARIANT::from(q))
+                                .is_err()
+                        {
+                            set_vbr();
+                        }
+                    }
+                }
+
+                if mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0).is_err() {
+                    last_mft_err = "BEGIN_STREAMING failed".to_string();
+                    continue;
+                }
+                if mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0).is_err() {
+                    last_mft_err = "START_OF_STREAM failed".to_string();
+                    continue;
+                }
+                return Ok((mft, is_async, use_d3d));
+            }
+            Err(last_mft_err)
         };
 
         let mut chosen = None;
         let mut last_err = String::new();
         for c in codec_preference_order(cfg) {
             match activate_encoder(c) {
-                Ok((m, is_async)) => {
-                    chosen = Some((c, m, is_async));
+                Ok((m, is_async, use_d3d)) => {
+                    chosen = Some((c, m, is_async, use_d3d));
                     break;
                 }
                 Err(e) => last_err = e,
             }
         }
-        let (codec, mft, is_async) = chosen.ok_or(last_err)?;
+        let (codec, mft, is_async, use_d3d) = chosen.ok_or(last_err)?;
+
+        // Allocate optional CPU-staging texture ONLY when legacy AMD/Intel MFT rejects D3D11 surfaces.
+        let staging_nv12: Option<ID3D11Texture2D> = if !use_d3d {
+            let sdesc = D3D11_TEXTURE2D_DESC {
+                Width: out_w,
+                Height: out_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_STAGING,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                ..Default::default()
+            };
+            let mut stex: Option<ID3D11Texture2D> = None;
+            device.CreateTexture2D(&sdesc, None, Some(&mut stex)).map_err(|e| format!("CreateStagingNV12: {e}"))?;
+            stex
+        } else {
+            None
+        };
+        let mut staging_buf: Vec<u8> = if !use_d3d {
+            vec![0u8; (out_w * out_h * 3 / 2) as usize]
+        } else {
+            Vec::new()
+        };
+        let mut reusable_in: Option<(windows::Win32::Media::MediaFoundation::IMFSample, IMFMediaBuffer)> = None;
         let event_gen: Option<IMFMediaEventGenerator> = if is_async {
             mft.cast().ok()
         } else {
@@ -1557,6 +1727,7 @@ float3 sample_sdr(float2 uv) {
         native_state.video_ring.lock().set_disk_spill(spill_dir);
         native_state.video_ring.lock().reset_stream(codec, out_w, out_h, fps);
         native_state.sys_pcm.lock().clear();
+        native_state.mic_pcm.lock().set_enabled(cfg.audio_mode == AudioMode::SystemAndMic);
         native_state.mic_pcm.lock().clear();
         native_state.active.store(true, Ordering::SeqCst);
         on_encoder_ready(codec.encoder_label(&vendor_tag));
@@ -1719,6 +1890,9 @@ float3 sample_sdr(float2 uv) {
             }
         };
 
+        let mut last_rendered_slot: Option<usize> = None;
+        let mut frame_dirty = true;
+
         // Main constant-FPS zero-copy GPU capture loop!
         while !stop_flag.load(Ordering::Relaxed) && !restart_flag.load(Ordering::Relaxed) {
             // Drain async MFT events first (never block).
@@ -1750,8 +1924,10 @@ float3 sample_sdr(float2 uv) {
                         cur_visible = frame_info.PointerPosition.Visible.as_bool();
                         cur_x = frame_info.PointerPosition.Position.x;
                         cur_y = frame_info.PointerPosition.Position.y;
+                        frame_dirty = true;
                     }
                     if frame_info.PointerShapeBufferSize > 0 {
+                        frame_dirty = true;
                         shape_buf.resize(frame_info.PointerShapeBufferSize as usize, 0);
                         let mut required = 0u32;
                         let mut sinfo = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
@@ -1889,6 +2065,7 @@ float3 sample_sdr(float2 uv) {
                             }
                             if let Some((ref ctex, _, _, _, _)) = src_copy {
                                 context.CopyResource(ctex, &tex);
+                                frame_dirty = true;
                             }
                         }
                     }
@@ -1925,66 +2102,114 @@ float3 sample_sdr(float2 uv) {
                 }
             }
 
-            // Render src_srv -> NV12 Y & UV planes directly in GPU VRAM (0.12 ms on RTX 5060!).
-            let is_hdr = sfmt == DXGI_FORMAT_R16G16B16A16_FLOAT.0;
-            let _is_10b = sfmt == DXGI_FORMAT_R10G10B10A2_UNORM.0;
-            let sdr_scale = (sdr_white_nits as f32 / 80.0).clamp(1.0, 12.5);
-            let params = ShaderParams {
-                inv_sdr_white: if is_hdr { 1.0 / sdr_scale } else { 1.0 },
-                is_hdr: if is_hdr { 1 } else { 0 },
-                tex_w: sw as f32,
-                tex_h: sh as f32,
-                cur_x: cur_x as f32,
-                cur_y: cur_y as f32,
-                cur_w: cur_w as f32,
-                cur_h: cur_h as f32,
-                cur_visible: if cur_visible && cursor_tex_srv.is_some() { 1 } else { 0 },
-                _pad0: 0,
-                _pad1: 0,
-                _pad2: 0,
+            // Skip both HLSL passes completely on static frames (huge win for AMD/Intel iGPUs!).
+            let rendered_idx = if frame_dirty || last_rendered_slot.is_none() {
+                let is_hdr = sfmt == DXGI_FORMAT_R16G16B16A16_FLOAT.0;
+                let sdr_scale = (sdr_white_nits as f32 / 80.0).clamp(1.0, 12.5);
+                let params = ShaderParams {
+                    inv_sdr_white: if is_hdr { 1.0 / sdr_scale } else { 1.0 },
+                    is_hdr: if is_hdr { 1 } else { 0 },
+                    tex_w: sw as f32,
+                    tex_h: sh as f32,
+                    cur_x: cur_x as f32,
+                    cur_y: cur_y as f32,
+                    cur_w: cur_w as f32,
+                    cur_h: cur_h as f32,
+                    cur_visible: if cur_visible && cursor_tex_srv.is_some() { 1 } else { 0 },
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
+                };
+                context.UpdateSubresource(&cbuf, 0, None, &params as *const _ as _, 0, 0);
+
+                let idx = slot_idx;
+                let slot = &nv12_pool[idx];
+                slot_idx = (slot_idx + 1) % nv12_pool.len();
+
+                context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                context.IASetInputLayout(None);
+                context.VSSetShader(&vs, None);
+                context.PSSetConstantBuffers(0, Some(&[Some(cbuf.clone())]));
+                let srvs = [
+                    Some(src_srv.clone()),
+                    cursor_tex_srv.as_ref().map(|(_, s)| s.clone()),
+                ];
+                context.PSSetShaderResources(0, Some(&srvs));
+                context.PSSetSamplers(0, Some(&[Some(smp_lin.clone()), Some(smp_pt.clone())]));
+
+                // Pass 1: Y plane
+                context.RSSetViewports(Some(&vp_y));
+                context.OMSetRenderTargets(Some(&[Some(slot.rtv_y.clone())]), None);
+                context.PSSetShader(&ps_y, None);
+                context.Draw(3, 0);
+
+                // Pass 2: UV plane
+                context.RSSetViewports(Some(&vp_uv));
+                context.OMSetRenderTargets(Some(&[Some(slot.rtv_uv.clone())]), None);
+                context.PSSetShader(&ps_uv, None);
+                context.Draw(3, 0);
+
+                // Unbind RTVs/SRVs before handing NV12 surface to MFT or staging copy.
+                context.OMSetRenderTargets(None, None);
+                context.PSSetShaderResources(0, Some(&[None, None]));
+
+                if let Some(ref stex) = staging_nv12 {
+                    context.CopyResource(stex, &slot.tex);
+                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    if context.Map(stex, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).is_ok() {
+                        let pitch = mapped.RowPitch as usize;
+                        let src = mapped.pData as *const u8;
+                        let y_len = (out_w * out_h) as usize;
+                        let w_us = out_w as usize;
+                        for row in 0..out_h as usize {
+                            let srow = std::slice::from_raw_parts(src.add(row * pitch), w_us);
+                            staging_buf[row * w_us..(row + 1) * w_us].copy_from_slice(srow);
+                        }
+                        let uv_src = src.add((out_h as usize) * pitch);
+                        for row in 0..(out_h / 2) as usize {
+                            let srow = std::slice::from_raw_parts(uv_src.add(row * pitch), w_us);
+                            staging_buf[y_len + row * w_us..y_len + (row + 1) * w_us].copy_from_slice(srow);
+                        }
+                        context.Unmap(stex, 0);
+                    }
+                }
+
+                last_rendered_slot = Some(idx);
+                frame_dirty = false;
+                idx
+            } else {
+                last_rendered_slot.unwrap()
             };
-            context.UpdateSubresource(&cbuf, 0, None, &params as *const _ as _, 0, 0);
 
-            let slot = &nv12_pool[slot_idx];
-            slot_idx = (slot_idx + 1) % nv12_pool.len();
-
-            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            context.IASetInputLayout(None);
-            context.VSSetShader(&vs, None);
-            context.PSSetConstantBuffers(0, Some(&[Some(cbuf.clone())]));
-            let srvs = [
-                Some(src_srv.clone()),
-                cursor_tex_srv.as_ref().map(|(_, s)| s.clone()),
-            ];
-            context.PSSetShaderResources(0, Some(&srvs));
-            context.PSSetSamplers(0, Some(&[Some(smp_lin.clone()), Some(smp_pt.clone())]));
-
-            // Pass 1: Y plane
-            context.RSSetViewports(Some(&vp_y));
-            context.OMSetRenderTargets(Some(&[Some(slot.rtv_y.clone())]), None);
-            context.PSSetShader(&ps_y, None);
-            context.Draw(3, 0);
-
-            // Pass 2: UV plane
-            context.RSSetViewports(Some(&vp_uv));
-            context.OMSetRenderTargets(Some(&[Some(slot.rtv_uv.clone())]), None);
-            context.PSSetShader(&ps_uv, None);
-            context.Draw(3, 0);
-
-            // Unbind RTVs/SRVs before handing NV12 surface to NVENC MFT.
-            context.OMSetRenderTargets(None, None);
-            context.PSSetShaderResources(0, Some(&[None, None]));
-
-            // Feed GPU NV12 texture zero-copy into the hardware encoder MFT.
-            let Ok(media_buf): Result<IMFMediaBuffer, _> =
-                MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &slot.tex, 0, false)
-            else {
-                continue;
-            };
-            let _ = media_buf.SetCurrentLength(out_w * out_h * 3 / 2);
-            let Ok(sample) = MFCreateSample() else { continue };
-            let _ = sample.AddBuffer(&media_buf);
+            let slot = &nv12_pool[rendered_idx];
             let pts_hns = (frame_idx as i64) * frame_dur_hns;
+
+            let sample = if use_d3d {
+                let Ok(media_buf): Result<IMFMediaBuffer, _> =
+                    MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &slot.tex, 0, false)
+                else {
+                    continue;
+                };
+                let _ = media_buf.SetCurrentLength(out_w * out_h * 3 / 2);
+                let Ok(s) = MFCreateSample() else { continue };
+                let _ = s.AddBuffer(&media_buf);
+                s
+            } else {
+                if reusable_in.is_none() {
+                    let Ok(s) = MFCreateSample() else { continue };
+                    let Ok(b) = MFCreateMemoryBuffer(staging_buf.len() as u32) else { continue };
+                    let _ = s.AddBuffer(&b);
+                    reusable_in = Some((s, b));
+                }
+                let Some((ref s, ref b)) = reusable_in else { continue };
+                let mut dst_ptr = std::ptr::null_mut();
+                if b.Lock(&mut dst_ptr, None, None).is_ok() && !dst_ptr.is_null() {
+                    std::ptr::copy_nonoverlapping(staging_buf.as_ptr(), dst_ptr, staging_buf.len());
+                    let _ = b.Unlock();
+                    let _ = b.SetCurrentLength(staging_buf.len() as u32);
+                }
+                s.clone()
+            };
             let _ = sample.SetSampleTime(pts_hns);
             let _ = sample.SetSampleDuration(frame_dur_hns);
 
